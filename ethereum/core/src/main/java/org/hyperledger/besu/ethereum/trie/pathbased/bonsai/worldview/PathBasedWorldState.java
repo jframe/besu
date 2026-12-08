@@ -250,6 +250,12 @@ public abstract class PathBasedWorldState
           stateUpdater.beginBlockPersist(blockHeader);
         }
         computation.applyTo(stateUpdater);
+        if (blockHeader != null
+            && org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoConfig
+                .VALUE_HISTORY) {
+          org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoValueHistory.write(
+              stateUpdater.getWorldStateTransaction(), accumulator, blockHeader.getNumber());
+        }
       }
       final Hash calculatedRootHash = computation.root();
       stageWorldStateKeys(

@@ -160,6 +160,17 @@ public class TrieLogManager {
         .put(
             blockHeader.getBlockHash().getBytes().toArrayUnsafe(),
             trieLogFactory.serialize(trieLog));
+    if (org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoConfig.SLIM_TRIE_LOG) {
+      // measured beside the full log, which rollback still needs. Own transaction: the trie log
+      // save commits only the trie log transaction and drops the state one.
+      final var tx = rootWorldStateStorage.getComposedWorldStateStorage().startTransaction();
+      tx.put(
+          org.hyperledger.besu.ethereum.storage.keyvalue.KeyValueSegmentIdentifier
+              .PROTO_SLIM_TRIE_LOG,
+          blockHeader.getBlockHash().getBytes().toArrayUnsafe(),
+          BonsaiTrieLogFactory.serializeSlim(trieLog));
+      tx.commit();
+    }
   }
 
   public long getMaxLayersToLoad() {

@@ -121,7 +121,11 @@ public class BonsaiWorldStateKeyValueStorage implements WorldStateKeyValueStorag
 
     this.cacheManager = cacheManager;
     this.cacheVersion = cacheManager.getCurrentVersion();
-    this.trieNodeStrategy = new BonsaiTrieNodeStrategy();
+    this.trieNodeStrategy =
+        org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoConfig.TRIE_STRATEGY
+            ? new org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoTrieNodeStrategy(
+                new BonsaiTrieNodeStrategy())
+            : new BonsaiTrieNodeStrategy();
   }
 
   public BonsaiWorldStateKeyValueStorage(

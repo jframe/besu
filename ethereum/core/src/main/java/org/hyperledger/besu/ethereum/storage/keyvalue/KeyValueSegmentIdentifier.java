@@ -46,6 +46,11 @@ public enum KeyValueSegmentIdentifier implements SegmentIdentifier {
       "ACCOUNT_STORAGE_ARCHIVE", EnumSet.of(X_BONSAI_ARCHIVE), true, false, true, true),
   TRIE_BRANCH_STORAGE_ARCHIVE(
       "TRIE_BRANCH_STORAGE_ARCHIVE", EnumSet.of(X_BONSAI_ARCHIVE), true, false, false, false),
+  PROTO_ACCOUNT_HISTORY("PROTO_ACCOUNT_HISTORY", EnumSet.of(BONSAI), false, true, false, false),
+  PROTO_STORAGE_HISTORY("PROTO_STORAGE_HISTORY", EnumSet.of(BONSAI), false, true, false, false),
+  PROTO_NODE_HISTORY("PROTO_NODE_HISTORY", EnumSet.of(BONSAI), false, true, false, false),
+  // same blob settings as TRIE_LOG_STORAGE so the two compare like for like
+  PROTO_SLIM_TRIE_LOG("PROTO_SLIM_TRIE_LOG", EnumSet.of(BONSAI), true, false, true, false),
   VARIABLES(new byte[] {11}), // formerly GOQUORUM_PRIVATE_WORLD_STATE
 
   // previously supported GoQuorum private states

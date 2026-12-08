@@ -140,6 +140,41 @@ public class BonsaiTrieLogFactory implements TrieLogFactory {
     output.endList(); // container
   }
 
+  /** Prototype: only which keys changed; priors live in value history, new values at head. */
+  public static byte[] serializeSlim(final TrieLog layer) {
+    layer.freeze();
+    final Set<Address> addresses = new TreeSet<>();
+    addresses.addAll(layer.getAccountChanges().keySet());
+    addresses.addAll(layer.getCodeChanges().keySet());
+    addresses.addAll(layer.getStorageChanges().keySet());
+    final BytesValueRLPOutput output = new BytesValueRLPOutput();
+    output.startList();
+    output.writeBytes(layer.getBlockHash().getBytes());
+    // prototype: only which keys changed; priors live in value history, new values at head
+    for (final Address address : addresses) {
+      output.startList();
+      output.writeBytes(address.getBytes());
+      final TrieLog.LogTuple<AccountValue> a = layer.getAccountChanges().get(address);
+      final TrieLog.LogTuple<Bytes> c = layer.getCodeChanges().get(address);
+      output.writeIntScalar(
+          (a != null && !a.isUnchanged() ? 1 : 0) | (c != null && !c.isUnchanged() ? 2 : 0));
+      final Map<StorageSlotKey, TrieLog.LogTuple<UInt256>> slots =
+          layer.getStorageChanges().get(address);
+      output.startList();
+      if (slots != null) {
+        for (final var e : slots.entrySet()) {
+          if (!e.getValue().isUnchanged()) {
+            output.writeBytes(e.getKey().getSlotHash().getBytes());
+          }
+        }
+      }
+      output.endList();
+      output.endList();
+    }
+    output.endList();
+    return output.encoded().toArrayUnsafe();
+  }
+
   @Override
   public TrieLogLayer deserialize(final byte[] bytes) {
     return readFrom(new BytesValueRLPInput(Bytes.wrap(bytes), false));

@@ -47,6 +47,7 @@ public class BonsaiWorldStateProvider extends PathBasedWorldStateProvider {
 
   private final BonsaiCachedMerkleTrieLoader bonsaiCachedMerkleTrieLoader;
   private final Optional<Long> amsterdamMilestone;
+  private BonsaiCodeCache protoCodeCache;
   private volatile CodeFetcher codeFetcher = codeHash -> Optional.empty();
 
   public BonsaiWorldStateProvider(
@@ -80,6 +81,7 @@ public class BonsaiWorldStateProvider extends PathBasedWorldStateProvider {
     super(worldStateKeyValueStorage, blockchain, extraStorageConfiguration, pluginContext);
     this.bonsaiCachedMerkleTrieLoader = bonsaiCachedMerkleTrieLoader;
     this.amsterdamMilestone = amsterdamMilestone;
+    this.protoCodeCache = codeCache;
     this.evmConfiguration = evmConfiguration;
     provideWorldStateCacheManager(
         new BonsaiWorldStateCacheManager(
@@ -260,5 +262,34 @@ public class BonsaiWorldStateProvider extends PathBasedWorldStateProvider {
     return amsterdamMilestone
         .map(milestone -> Long.compareUnsigned(blockHeader.getTimestamp(), milestone) >= 0)
         .orElse(false);
+  }
+
+  @Override
+  public java.util.Optional<org.hyperledger.besu.plugin.services.worldstate.MutableWorldState>
+      getWorldState(
+          final org.hyperledger.besu.ethereum.worldstate.WorldStateQueryParams queryParams) {
+    final org.hyperledger.besu.plugin.data.BlockHeader header = queryParams.getBlockHeader();
+    if (org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoConfig.HISTORY_READS
+        && protoCodeCache != null
+        && !queryParams.shouldWorldStateUpdateHead()
+        && header != null
+        && header.getNumber() < blockchain.getChainHeadHeader().getNumber()) {
+      final BonsaiWorldState ws =
+          new BonsaiWorldState(
+              new org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistoricalStorage(
+                  worldStateKeyValueStorage, header.getNumber()),
+              org.hyperledger.besu.ethereum.trie.pathbased.bonsai.worldview.accumulator.preload
+                  .NoOpBonsaiCachedMerkleTrieLoader.INSTANCE,
+              worldStateCacheManager,
+              trieLogManager,
+              evmConfiguration,
+              org.hyperledger.besu.ethereum.trie.pathbased.bonsai.worldview.WorldStateConfig
+                  .newBuilder(worldStateConfig)
+                  .build(),
+              protoCodeCache);
+      ws.resetWorldStateTo(header);
+      return java.util.Optional.of(ws);
+    }
+    return super.getWorldState(queryParams);
   }
 }
