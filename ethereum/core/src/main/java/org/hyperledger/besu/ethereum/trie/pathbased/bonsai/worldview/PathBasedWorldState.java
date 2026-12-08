@@ -103,6 +103,15 @@ public abstract class PathBasedWorldState
    */
   protected boolean isStorageFrozen;
 
+  private volatile org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoNodeCapture
+      protoCapture;
+
+  /** The node capture of the state root computation running in a persist, if any. */
+  public org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoNodeCapture
+      getProtoCapture() {
+    return protoCapture;
+  }
+
   private boolean deferTrieLog;
   private Runnable trieLogWrite = () -> {};
 
@@ -242,20 +251,28 @@ public abstract class PathBasedWorldState
 
     final BonsaiWorldStateKeyValueStorage.Updater stateUpdater =
         worldStateKeyValueStorage.updater();
+    // history is written with the block's first trie log save, from what this computation loads
+    // and writes; rolling the head state saves no trie log and so writes none
+    final org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoNodeCapture capture =
+        blockHeader != null
+                && org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoConfig
+                    .NODE_HISTORY_ON
+            ? new org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoNodeCapture()
+            : null;
+    protoCapture = capture;
     try {
-      final StateRootComputation computation = committer.compute(this, blockHeader, accumulator);
+      final StateRootComputation computation;
+      try {
+        computation = committer.compute(this, blockHeader, accumulator);
+      } finally {
+        protoCapture = null;
+      }
       if (!isStorageFrozen()) {
         // Trie-disabled persists write no trie nodes, so skip the trie-node strategy hook.
         if (blockHeader != null && !isTrieDisabled()) {
           stateUpdater.beginBlockPersist(blockHeader);
         }
         computation.applyTo(stateUpdater);
-        if (blockHeader != null
-            && org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoConfig
-                .VALUE_HISTORY) {
-          org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoValueHistory.write(
-              stateUpdater.getWorldStateTransaction(), accumulator, blockHeader.getNumber());
-        }
       }
       final Hash calculatedRootHash = computation.root();
       stageWorldStateKeys(
@@ -264,10 +281,11 @@ public abstract class PathBasedWorldState
       if (blockHeader != null) {
         verifyWorldStateRoot(calculatedRootHash, blockHeader);
         if (deferTrieLog) {
-          trieLogWrite = trieLogManager.deferTrieLog(accumulator, calculatedRootHash, blockHeader);
+          trieLogWrite =
+              trieLogManager.deferTrieLog(accumulator, calculatedRootHash, blockHeader, capture);
         } else {
           // Trie log first, ahead of composed state, in case of an abnormal shutdown.
-          trieLogManager.saveTrieLog(accumulator, calculatedRootHash, blockHeader, this);
+          trieLogManager.saveTrieLog(accumulator, calculatedRootHash, blockHeader, this, capture);
         }
       }
 

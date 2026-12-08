@@ -16,6 +16,9 @@ package org.hyperledger.besu.ethereum.trie.pathbased.bonsai.trielog;
 
 import org.hyperledger.besu.datatypes.Hash;
 import org.hyperledger.besu.ethereum.chain.Blockchain;
+import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoConfig;
+import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistory;
+import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoNodeCapture;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.storage.BonsaiWorldStateKeyValueStorage;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.worldview.PathBasedWorldState;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.worldview.accumulator.PathBasedWorldStateUpdateAccumulator;
@@ -78,8 +81,21 @@ public class TrieLogManager {
       final Hash forWorldStateRootHash,
       final BlockHeader forBlockHeader,
       final PathBasedWorldState forWorldState) {
+    saveTrieLog(localUpdater, forWorldStateRootHash, forBlockHeader, forWorldState, null);
+  }
+
+  public void saveTrieLog(
+      final PathBasedWorldStateUpdateAccumulator<?> localUpdater,
+      final Hash forWorldStateRootHash,
+      final BlockHeader forBlockHeader,
+      final PathBasedWorldState forWorldState,
+      final ProtoNodeCapture capture) {
     storeTrieLog(
-        localUpdater, forWorldStateRootHash, forBlockHeader, forWorldState.getWorldStateStorage());
+        localUpdater,
+        forWorldStateRootHash,
+        forBlockHeader,
+        forWorldState.getWorldStateStorage(),
+        capture);
   }
 
   /**
@@ -95,9 +111,18 @@ public class TrieLogManager {
       final PathBasedWorldStateUpdateAccumulator<?> localUpdater,
       final Hash forWorldStateRootHash,
       final BlockHeader forBlockHeader) {
+    return deferTrieLog(localUpdater, forWorldStateRootHash, forBlockHeader, null);
+  }
+
+  public Runnable deferTrieLog(
+      final PathBasedWorldStateUpdateAccumulator<?> localUpdater,
+      final Hash forWorldStateRootHash,
+      final BlockHeader forBlockHeader,
+      final ProtoNodeCapture capture) {
     final TrieLogAccumulator changes = TrieLogChanges.copyOf(localUpdater);
     return () ->
-        storeTrieLog(changes, forWorldStateRootHash, forBlockHeader, rootWorldStateStorage);
+        storeTrieLog(
+            changes, forWorldStateRootHash, forBlockHeader, rootWorldStateStorage, capture);
   }
 
   protected synchronized void storeTrieLog(
@@ -105,6 +130,15 @@ public class TrieLogManager {
       final Hash forWorldStateRootHash,
       final BlockHeader forBlockHeader,
       final BonsaiWorldStateKeyValueStorage storage) {
+    storeTrieLog(localUpdater, forWorldStateRootHash, forBlockHeader, storage, null);
+  }
+
+  protected synchronized void storeTrieLog(
+      final TrieLogAccumulator localUpdater,
+      final Hash forWorldStateRootHash,
+      final BlockHeader forBlockHeader,
+      final BonsaiWorldStateKeyValueStorage storage,
+      final ProtoNodeCapture capture) {
     // do not overwrite a trielog layer that already exists in the database.
     // if it's only in memory we need to save it
     // for example, in case of reorg we don't replace a trielog layer
@@ -114,6 +148,14 @@ public class TrieLogManager {
       try {
         final TrieLog trieLog = prepareTrieLog(forBlockHeader, localUpdater);
         persistTrieLog(forBlockHeader, forWorldStateRootHash, trieLog, stateUpdater);
+        if (ProtoConfig.VALUE_HISTORY || ProtoConfig.NODE_HISTORY_ON) {
+          // once per executed block, canonical or not; reads skip blocks off the canonical chain
+          ProtoHistory.write(
+              rootWorldStateStorage.getComposedWorldStateStorage(),
+              forBlockHeader,
+              trieLog,
+              capture);
+        }
 
         // notify trie log added observers, synchronously
         trieLogObservers.forEach(o -> o.onTrieLogAdded(new TrieLogAddedEvent(trieLog)));

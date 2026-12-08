@@ -14,12 +14,9 @@
  */
 package org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto;
 
-import static org.hyperledger.besu.ethereum.storage.keyvalue.KeyValueSegmentIdentifier.PROTO_NODE_HISTORY;
-
 import org.hyperledger.besu.datatypes.Hash;
 import org.hyperledger.besu.ethereum.trie.MerkleTrie;
 import org.hyperledger.besu.ethereum.trie.NodeLoader;
-import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.archive.trienode.BinaryDiffCodec;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.storage.trienode.TrieNodeKey;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.storage.trienode.TrieNodeStrategy;
 import org.hyperledger.besu.plugin.data.BlockHeader;
@@ -37,27 +34,18 @@ import org.apache.tuweni.bytes.Bytes32;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Prototype trie store: optionally leafless, optionally writing prior nodes as history. */
+/** Prototype trie store: optionally leafless. Node history is written with the trie log. */
 public class ProtoTrieNodeStrategy implements TrieNodeStrategy {
   private static final Logger LOG = LoggerFactory.getLogger(ProtoTrieNodeStrategy.class);
-  private static final byte FULL = 0x00;
-  private static final byte DIFF = 0x01;
-  private static final byte ABSENT = 0x02;
-  private static final int FULL_INTERVAL = 16;
 
   private final TrieNodeStrategy base;
-  // nodes the block's tries loaded, which are the priors of the nodes it writes
+  // nodes the block's tries loaded, to find a branch or extension a leaf replaces
   private final Map<Bytes, Bytes> loaded = new ConcurrentHashMap<>();
   private volatile SegmentedKeyValueStorageTransaction blockTransaction;
   private volatile long block;
 
-  private final LongAdder fullCount = new LongAdder();
-  private final LongAdder diffCount = new LongAdder();
-  private final LongAdder absentCount = new LongAdder();
-  private final LongAdder historyBytes = new LongAdder();
   private final LongAdder leavesSkipped = new LongAdder();
   private final LongAdder staleRemoved = new LongAdder();
-  private final LongAdder priorReads = new LongAdder();
 
   public ProtoTrieNodeStrategy(final TrieNodeStrategy base) {
     this.base = base;
@@ -68,7 +56,9 @@ public class ProtoTrieNodeStrategy implements TrieNodeStrategy {
       final Hash stateRoot, final NodeLoader loader, final Function<Bytes, Bytes> keyOf) {
     return (location, hash) -> {
       final Optional<Bytes> node = loader.getNode(location, hash);
-      if (!hash.equals(MerkleTrie.EMPTY_TRIE_NODE_HASH) && loaded.size() < 4_000_000) {
+      if (ProtoConfig.LEAFLESS
+          && !hash.equals(MerkleTrie.EMPTY_TRIE_NODE_HASH)
+          && loaded.size() < 4_000_000) {
         node.ifPresent(n -> loaded.put(keyOf.apply(location), n));
       }
       return node;
@@ -84,18 +74,12 @@ public class ProtoTrieNodeStrategy implements TrieNodeStrategy {
     block = blockHeader.getNumber();
     if (block % 1000 == 0) {
       LOG.info(
-          "proto trie block={} nodeHistory full={} diff={} absent={} bytes={} leavesSkipped={}"
-              + " staleRemoved={} leavesRebuilt={} rebuildMisses={} priorReads={}",
+          "proto trie block={} leavesSkipped={} staleRemoved={} leavesRebuilt={} rebuildMisses={}",
           block,
-          fullCount.sum(),
-          diffCount.sum(),
-          absentCount.sum(),
-          historyBytes.sum(),
           leavesSkipped.sum(),
           staleRemoved.sum(),
           ProtoLeaves.REBUILT.sum(),
-          ProtoLeaves.REBUILD_MISSES.sum(),
-          priorReads.sum());
+          ProtoLeaves.REBUILD_MISSES.sum());
     }
   }
 
@@ -129,7 +113,6 @@ public class ProtoTrieNodeStrategy implements TrieNodeStrategy {
     } else {
       base.putTrieNode(storage, transaction, key, nodeHash, node);
     }
-    capture(storage, transaction, key, prior, node);
   }
 
   @Override
@@ -138,64 +121,6 @@ public class ProtoTrieNodeStrategy implements TrieNodeStrategy {
       final SegmentedKeyValueStorageTransaction transaction,
       final Bytes key) {
     base.removeTrieNode(storage, transaction, key);
-    capture(storage, transaction, key, loaded.get(key), null);
-  }
-
-  private void capture(
-      final SegmentedKeyValueStorage storage,
-      final SegmentedKeyValueStorageTransaction transaction,
-      final Bytes key,
-      final Bytes loadedPrior,
-      final Bytes node) {
-    if (!ProtoConfig.NODE_HISTORY_ON || transaction != blockTransaction) {
-      return;
-    }
-    final int depth = TrieNodeKey.location(key).size();
-    if (ProtoConfig.NODE_HISTORY_DEPTH >= 0 && depth > ProtoConfig.NODE_HISTORY_DEPTH) {
-      return;
-    }
-    // Bonsai leaves unreferenced nodes in place, and a node a block didn't load can still be
-    // the one an older state referenced, so read what the location holds
-    Bytes prior = loadedPrior;
-    if (prior == null) {
-      priorReads.increment();
-      prior = base.getTrieNode(storage, key, Bytes32.ZERO).orElse(null);
-    }
-    if (prior != null && prior.equals(node)) {
-      return;
-    }
-    // leaves have no history of their own in the leafless trie, value history covers them
-    final boolean noPrior = prior == null || (ProtoConfig.LEAFLESS && ProtoLeaves.isLeaf(prior));
-    final boolean noNode = node == null || (ProtoConfig.LEAFLESS && ProtoLeaves.isLeaf(node));
-    if (noPrior && noNode) {
-      return;
-    }
-    final Bytes value;
-    if (noPrior) {
-      value = Bytes.of(ABSENT);
-      absentCount.increment();
-    } else {
-      Bytes patch = null;
-      if (ProtoConfig.NODE_HISTORY_DIFF && !noNode && !isFullAnchor(key)) {
-        patch = BinaryDiffCodec.encode(node, prior);
-      }
-      if (patch != null && patch.size() < prior.size()) {
-        value = Bytes.concatenate(Bytes.of(DIFF), patch);
-        diffCount.increment();
-      } else {
-        value = Bytes.concatenate(Bytes.of(FULL), prior);
-        fullCount.increment();
-      }
-    }
-    // 0x10 is never a nibble, so one node's versions sort together, apart from its children's
-    final Bytes historyKey = Bytes.concatenate(key, Bytes.of(0x10), Bytes.ofUnsignedLong(block));
-    historyBytes.add(historyKey.size() + value.size());
-    transaction.put(PROTO_NODE_HISTORY, historyKey.toArrayUnsafe(), value.toArrayUnsafe());
-  }
-
-  // about one version in sixteen is stored whole, so a read never applies a long chain of diffs
-  private boolean isFullAnchor(final Bytes key) {
-    return Math.floorMod(key.hashCode() * 31 + (int) block * 0x9E3779B1, FULL_INTERVAL) == 0;
   }
 
   @Override

@@ -40,6 +40,16 @@ public class NoOpTrieLogManager extends TrieLogManager {
   }
 
   @Override
+  protected synchronized void storeTrieLog(
+      final TrieLogAccumulator localUpdater,
+      final Hash forWorldStateRootHash,
+      final BlockHeader forBlockHeader,
+      final BonsaiWorldStateKeyValueStorage storage,
+      final org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoNodeCapture capture) {
+    storeTrieLog(localUpdater, forWorldStateRootHash, forBlockHeader, storage);
+  }
+
+  @Override
   public long getMaxLayersToLoad() {
     return 0;
   }

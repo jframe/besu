@@ -273,11 +273,33 @@ public class BonsaiWorldStateProvider extends PathBasedWorldStateProvider {
         && protoCodeCache != null
         && !queryParams.shouldWorldStateUpdateHead()
         && header != null
-        && header.getNumber() < blockchain.getChainHeadHeader().getNumber()) {
+        && header.getNumber() < blockchain.getChainHeadHeader().getNumber()
+        // history holds canonical blocks only, read against a head state at the chain head
+        && blockchain
+            .getBlockHashByNumber(header.getNumber())
+            .filter(h -> h.equals(header.getBlockHash()))
+            .isPresent()
+        && worldStateKeyValueStorage
+            .getWorldStateBlockHash()
+            .filter(h -> h.equals(blockchain.getChainHeadHash()))
+            .isPresent()) {
       final BonsaiWorldState ws =
           new BonsaiWorldState(
               new org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistoricalStorage(
-                  worldStateKeyValueStorage, header.getNumber()),
+                  worldStateKeyValueStorage,
+                  header.getNumber(),
+                  (number, tag) ->
+                      blockchain
+                          .getBlockHashByNumber(number)
+                          .filter(
+                              h ->
+                                  h.getBytes()
+                                      .slice(
+                                          0,
+                                          org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto
+                                              .ProtoHistory.TAG_BYTES)
+                                      .equals(tag))
+                          .isPresent()),
               org.hyperledger.besu.ethereum.trie.pathbased.bonsai.worldview.accumulator.preload
                   .NoOpBonsaiCachedMerkleTrieLoader.INSTANCE,
               worldStateCacheManager,
@@ -288,7 +310,9 @@ public class BonsaiWorldStateProvider extends PathBasedWorldStateProvider {
                   .build(),
               protoCodeCache);
       ws.resetWorldStateTo(header);
-      return java.util.Optional.of(ws);
+      // frozen like any non-head state Bonsai hands out, so a block run on it keeps only its trie
+      // log
+      return java.util.Optional.of(ws.freezeInPlace());
     }
     return super.getWorldState(queryParams);
   }

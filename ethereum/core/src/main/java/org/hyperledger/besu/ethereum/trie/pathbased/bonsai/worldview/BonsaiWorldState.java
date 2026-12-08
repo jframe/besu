@@ -243,6 +243,12 @@ public class BonsaiWorldState extends PathBasedWorldState {
     return this;
   }
 
+  /** Freezes the world state over its own storage, for storage that drops writes itself. */
+  public BonsaiWorldState freezeInPlace() {
+    this.isStorageFrozen = true;
+    return this;
+  }
+
   public void disableCacheMerkleTrieLoader() {
     this.bonsaiCachedMerkleTrieLoader = NoOpBonsaiCachedMerkleTrieLoader.INSTANCE;
   }
@@ -287,9 +293,21 @@ public class BonsaiWorldState extends PathBasedWorldState {
   }
 
   private NodeLoader wrapNodeLoader(final NodeLoader loader, final Function<Bytes, Bytes> keyOf) {
-    return getWorldStateStorage()
-        .getTrieNodeStrategy()
-        .wrapNodeLoader(worldStateRootHash, loader, keyOf);
+    final NodeLoader wrapped =
+        getWorldStateStorage()
+            .getTrieNodeStrategy()
+            .wrapNodeLoader(worldStateRootHash, loader, keyOf);
+    final var capture = getProtoCapture();
+    if (capture == null) {
+      return wrapped;
+    }
+    // the nodes this computation loads are the priors of the nodes it writes
+    return (location, hash) -> {
+      final Optional<Bytes> node = wrapped.getNode(location, hash);
+      node.filter(org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistory::isTracked)
+          .ifPresent(n -> capture.loaded(keyOf.apply(location), n));
+      return node;
+    };
   }
 
   private MerkleTrie<Bytes, Bytes> createTrie(final NodeLoader nodeLoader, final Bytes32 rootHash) {

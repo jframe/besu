@@ -47,8 +47,12 @@ import org.apache.tuweni.bytes.Bytes32;
 public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
   private final SegmentedKeyValueStorage db;
   private final long block;
+  private final ProtoHistory.Canonical canonical;
 
-  public ProtoHistoricalStorage(final BonsaiWorldStateKeyValueStorage head, final long block) {
+  public ProtoHistoricalStorage(
+      final BonsaiWorldStateKeyValueStorage head,
+      final long block,
+      final ProtoHistory.Canonical canonical) {
     super(
         head.getFlatDbStrategyProvider(),
         head.getComposedWorldStateStorage(),
@@ -58,23 +62,18 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
         head.getTrieNodeStrategy());
     this.db = head.getComposedWorldStateStorage();
     this.block = block;
+    this.canonical = canonical;
   }
 
-  // empty: no change after the block, so the head value holds; else the raw value it had then
-  private Optional<byte[]> history(
-      final SegmentIdentifier segment, final Bytes key, final Bytes separator) {
-    final Bytes prefix = Bytes.concatenate(key, separator);
-    return db.getNearestAfter(segment, Bytes.concatenate(prefix, Bytes.ofUnsignedLong(block + 1)))
-        .filter(
-            n ->
-                n.key().size() == prefix.size() + 8
-                    && n.key().slice(0, prefix.size()).equals(prefix))
+  // empty: no canonical change after the block, so the head value holds; else the raw value then
+  private Optional<byte[]> history(final SegmentIdentifier segment, final Bytes key) {
+    return ProtoHistory.canonicalAfter(db, segment, key, block, canonical)
         .map(n -> n.value().orElse(new byte[0]));
   }
 
   private Optional<Bytes> valueAt(final boolean storage, final Bytes key) {
     final Optional<byte[]> prior =
-        history(storage ? PROTO_STORAGE_HISTORY : PROTO_ACCOUNT_HISTORY, key, Bytes.EMPTY);
+        history(storage ? PROTO_STORAGE_HISTORY : PROTO_ACCOUNT_HISTORY, key);
     if (prior.isPresent()) {
       return prior.get().length == 0 ? Optional.empty() : Optional.of(Bytes.wrap(prior.get()));
     }
@@ -111,14 +110,9 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
   }
 
   private Optional<Bytes> nodeAt(final Bytes key, final long at) {
-    final Bytes prefix = Bytes.concatenate(key, Bytes.of(0x10));
+    final Bytes prefix = Bytes.concatenate(key, ProtoHistory.NODE_SEPARATOR);
     final Optional<SegmentedKeyValueStorage.NearestKeyValue> entry =
-        db.getNearestAfter(
-                PROTO_NODE_HISTORY, Bytes.concatenate(prefix, Bytes.ofUnsignedLong(at + 1)))
-            .filter(
-                n ->
-                    n.key().size() == prefix.size() + 8
-                        && n.key().slice(0, prefix.size()).equals(prefix));
+        ProtoHistory.canonicalAfter(db, PROTO_NODE_HISTORY, prefix, at, canonical);
     if (entry.isEmpty()) {
       return db.get(TRIE_BRANCH_STORAGE, key.toArrayUnsafe()).map(Bytes::wrap);
     }
@@ -127,7 +121,7 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
     return switch (value.get(0)) {
       case 0 -> Optional.of(body);
       case 1 ->
-          nodeAt(key, entry.get().key().slice(prefix.size()).toLong())
+          nodeAt(key, ProtoHistory.blockOf(entry.get().key(), prefix.size()))
               .map(newer -> BinaryDiffCodec.apply(newer, body));
       default -> Optional.empty();
     };
@@ -212,9 +206,19 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
     return Optional.empty();
   }
 
+  /**
+   * A block can be run on a past state, for a fork off it. The world state is frozen, so nothing it
+   * writes is kept: the updater writes to memory that is dropped.
+   */
   @Override
   public Updater updater() {
-    throw new UnsupportedOperationException("historical prototype state is read only");
+    return new Updater(
+        new org.hyperledger.besu.services.kvstore.SegmentedInMemoryKeyValueStorage()
+            .startTransaction(),
+        new org.hyperledger.besu.services.kvstore.InMemoryKeyValueStorage().startTransaction(),
+        getFlatDbStrategy(),
+        db,
+        getTrieNodeStrategy());
   }
 
   @Override
