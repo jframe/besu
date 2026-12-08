@@ -269,6 +269,11 @@ public class BonsaiWorldStateKeyValueStorage implements WorldStateKeyValueStorag
 
   public boolean isWorldStateAvailable(
       final TrieBranchType trieBranchType, final Bytes32 rootHash, final Hash blockHash) {
+    // history covers every block, so a pruned trie log doesn't make a past state unavailable;
+    // the history reader still refuses blocks that aren't canonical
+    if (org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoConfig.HISTORY_READS) {
+      return true;
+    }
     return composedWorldStateStorage
         .get(TrieBranchSegments.segmentFor(trieBranchType), WORLD_ROOT_HASH_KEY)
         .map(Bytes32::wrap)
@@ -333,6 +338,7 @@ public class BonsaiWorldStateKeyValueStorage implements WorldStateKeyValueStorag
   protected synchronized void doClose() throws Exception {
     if (!isClosed.get()) {
       subscribers.forEach(StorageSubscriber::onCloseStorage);
+      org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistory.drain();
       composedWorldStateStorage.close();
       trieLogStorage.close();
       isClosed.set(true);

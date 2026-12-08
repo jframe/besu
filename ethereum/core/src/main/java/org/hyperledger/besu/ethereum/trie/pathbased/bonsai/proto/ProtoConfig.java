@@ -38,6 +38,9 @@ public final class ProtoConfig {
   public static final boolean HISTORY_READS =
       VALUE_HISTORY && !Boolean.getBoolean("besu.proto.noHistoryReads");
 
+  /** Threads writing history off the import thread, or 0 to write it inline. */
+  public static final int ASYNC_HISTORY_THREADS = Integer.getInteger("besu.proto.asyncHistory", 0);
+
   public static final boolean NODE_HISTORY_ON = !"off".equals(NODE_HISTORY);
   public static final boolean NODE_HISTORY_DIFF = "diff".equals(NODE_HISTORY);
   public static final boolean TRIE_STRATEGY = LEAFLESS || NODE_HISTORY_ON;

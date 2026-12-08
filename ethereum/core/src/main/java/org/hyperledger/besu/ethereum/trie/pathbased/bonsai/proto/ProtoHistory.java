@@ -35,6 +35,11 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Phaser;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 
 import org.apache.tuweni.bytes.Bytes;
@@ -78,6 +83,54 @@ public final class ProtoHistory {
     return Bytes.concatenate(
         Bytes.ofUnsignedLong(header.getNumber()),
         header.getBlockHash().getBytes().slice(0, TAG_BYTES));
+  }
+
+  private static final ExecutorService WRITERS =
+      ProtoConfig.ASYNC_HISTORY_THREADS > 0
+          ? new ThreadPoolExecutor(
+              ProtoConfig.ASYNC_HISTORY_THREADS,
+              ProtoConfig.ASYNC_HISTORY_THREADS,
+              0L,
+              TimeUnit.MILLISECONDS,
+              // bounded, and the importer writes itself when it is full, so history keeps up
+              new ArrayBlockingQueue<>(64),
+              r -> {
+                final Thread t = new Thread(r, "proto-history");
+                t.setDaemon(true);
+                return t;
+              },
+              new ThreadPoolExecutor.CallerRunsPolicy())
+          : null;
+  private static final Phaser PENDING = new Phaser(1);
+
+  /** Writes the block's history, on the writer pool if there is one. */
+  public static void submit(
+      final SegmentedKeyValueStorage db,
+      final BlockHeader header,
+      final TrieLog trieLog,
+      final ProtoNodeCapture capture) {
+    if (WRITERS == null) {
+      write(db, header, trieLog, capture);
+      return;
+    }
+    PENDING.register();
+    WRITERS.execute(
+        () -> {
+          try {
+            write(db, header, trieLog, capture);
+          } catch (final RuntimeException e) {
+            LOG.error("proto history write failed for block {}", header.getNumber(), e);
+          } finally {
+            PENDING.arriveAndDeregister();
+          }
+        });
+  }
+
+  /** Waits for queued history writes, before the storage they write to closes. */
+  public static void drain() {
+    if (WRITERS != null) {
+      PENDING.arriveAndAwaitAdvance();
+    }
   }
 
   /** Writes the block's value and node history in its own transaction. */

@@ -150,7 +150,7 @@ public class TrieLogManager {
         persistTrieLog(forBlockHeader, forWorldStateRootHash, trieLog, stateUpdater);
         if (ProtoConfig.VALUE_HISTORY || ProtoConfig.NODE_HISTORY_ON) {
           // once per executed block, canonical or not; reads skip blocks off the canonical chain
-          ProtoHistory.write(
+          ProtoHistory.submit(
               rootWorldStateStorage.getComposedWorldStateStorage(),
               forBlockHeader,
               trieLog,
