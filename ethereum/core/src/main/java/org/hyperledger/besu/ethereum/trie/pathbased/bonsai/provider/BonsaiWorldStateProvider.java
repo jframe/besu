@@ -283,6 +283,8 @@ public class BonsaiWorldStateProvider extends PathBasedWorldStateProvider {
             .getWorldStateBlockHash()
             .filter(h -> h.equals(blockchain.getChainHeadHash()))
             .isPresent()) {
+      org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistory.awaitWrittenAbove(
+          header.getNumber());
       final BonsaiWorldState ws =
           new BonsaiWorldState(
               new org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistoricalStorage(

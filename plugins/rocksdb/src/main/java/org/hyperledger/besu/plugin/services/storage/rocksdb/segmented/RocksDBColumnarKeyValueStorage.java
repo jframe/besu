@@ -296,6 +296,10 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
             .setBlobCompressionType(CompressionType.LZ4_COMPRESSION)
             .setTableFormatConfig(basedTableConfig)
             .setLevelCompactionDynamicLevelBytes(dynamicLevelBytes);
+    if (Boolean.getBoolean("besu.proto.zstdHistory") && segment.getName().startsWith("PROTO_")) {
+      // prototype history tables: zstd beat whole nodes and LZ4 diffs in the offline re-encode
+      cfOptions.setCompressionType(CompressionType.ZSTD_COMPRESSION);
+    }
     columnFamilyOptionsList.add(cfOptions);
     if (segment.containsStaticData()) {
       configureBlobDBForSegment(segment, configuration, cfOptions);

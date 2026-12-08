@@ -35,9 +35,9 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Phaser;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
@@ -101,7 +101,8 @@ public final class ProtoHistory {
               },
               new ThreadPoolExecutor.CallerRunsPolicy())
           : null;
-  private static final Phaser PENDING = new Phaser(1);
+  // blocks whose history is queued or being written, with a count for forks at the same height
+  private static final TreeMap<Long, Integer> QUEUED = new TreeMap<>();
 
   /** Writes the block's history, on the writer pool if there is one. */
   public static void submit(
@@ -113,23 +114,59 @@ public final class ProtoHistory {
       write(db, header, trieLog, capture);
       return;
     }
-    PENDING.register();
+    final long number = header.getNumber();
+    synchronized (QUEUED) {
+      QUEUED.merge(number, 1, Integer::sum);
+    }
     WRITERS.execute(
         () -> {
           try {
             write(db, header, trieLog, capture);
           } catch (final RuntimeException e) {
-            LOG.error("proto history write failed for block {}", header.getNumber(), e);
+            LOG.error("proto history write failed for block {}", number, e);
           } finally {
-            PENDING.arriveAndDeregister();
+            synchronized (QUEUED) {
+              QUEUED.computeIfPresent(number, (k, c) -> c == 1 ? null : c - 1);
+              QUEUED.notifyAll();
+            }
           }
         });
   }
 
+  /**
+   * Waits until the history of every block above {@code block} queued so far is written, so a read
+   * at {@code block} doesn't miss an entry and answer with a newer value.
+   */
+  public static void awaitWrittenAbove(final long block) {
+    if (WRITERS == null) {
+      return;
+    }
+    synchronized (QUEUED) {
+      // only what is queued now: later blocks keep arriving during an import
+      final Set<Long> waitFor = new HashSet<>(QUEUED.tailMap(block, false).keySet());
+      try {
+        while (waitFor.stream().anyMatch(QUEUED::containsKey)) {
+          QUEUED.wait();
+        }
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
   /** Waits for queued history writes, before the storage they write to closes. */
   public static void drain() {
-    if (WRITERS != null) {
-      PENDING.arriveAndAwaitAdvance();
+    if (WRITERS == null) {
+      return;
+    }
+    synchronized (QUEUED) {
+      try {
+        while (!QUEUED.isEmpty()) {
+          QUEUED.wait();
+        }
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
     }
   }
 
