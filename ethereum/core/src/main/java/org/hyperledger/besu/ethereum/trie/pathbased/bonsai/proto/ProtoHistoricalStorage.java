@@ -162,48 +162,71 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
     for (int i = 0; i < location.size(); i++) {
       seek[prefix.size() + i / 2] |= (byte) (location.get(i) << (i % 2 == 0 ? 4 : 0));
     }
-    final Set<Bytes> candidates = new LinkedHashSet<>();
+    final Set<Bytes> tried = new LinkedHashSet<>();
     for (final SegmentIdentifier segment :
         storage
             ? List.of(ACCOUNT_STORAGE_STORAGE, PROTO_STORAGE_HISTORY)
             : List.of(ACCOUNT_INFO_STATE, PROTO_ACCOUNT_HISTORY)) {
-      try (var stream = db.streamFromKey(segment, seek)) {
-        stream
-            .limit(256)
-            .map(p -> Bytes.wrap(p.getKey()))
-            .takeWhile(
-                k ->
-                    k.size() >= prefix.size() + 32
-                        && k.slice(0, prefix.size()).equals(prefix)
-                        && CompactEncoding.bytesToPath(k.slice(prefix.size(), 32))
-                            .slice(0, location.size())
-                            .equals(location))
-            .forEach(k -> candidates.add(k.slice(0, prefix.size() + 32)));
-      }
-    }
-    for (final Bytes full : candidates) {
-      final Optional<Bytes> value = valueAt(storage, full);
-      if (value.isEmpty()) {
-        continue;
-      }
-      final Bytes path = CompactEncoding.bytesToPath(full.slice(prefix.size()));
-      final BytesValueRLPOutput out = new BytesValueRLPOutput();
-      out.startList();
-      out.writeBytes(CompactEncoding.encode(path.slice(location.size())));
-      if (storage) {
-        final BytesValueRLPOutput v = new BytesValueRLPOutput();
-        v.writeBytes(value.get().trimLeadingZeros());
-        out.writeBytes(v.encoded());
-      } else {
-        out.writeBytes(value.get());
-      }
-      out.endList();
-      final Bytes leaf = out.encoded();
-      if (Hash.hash(leaf).getBytes().equals(nodeHash)) {
-        return Optional.of(leaf);
+      // one seek per distinct key: a hot key's many history entries can't hide the keys after it
+      Bytes from = Bytes.wrap(seek);
+      while (true) {
+        final Optional<Bytes> next = firstKeyFrom(segment, from);
+        if (next.isEmpty() || !underLocation(next.get(), prefix, location)) {
+          break;
+        }
+        final Bytes full = next.get().slice(0, prefix.size() + 32);
+        // past every entry of this key: its history keys are full ‖ 12 byte suffix
+        from = Bytes.concatenate(full, Bytes.repeat((byte) 0xff, ProtoHistory.SUFFIX_BYTES + 1));
+        if (!tried.add(full)) {
+          continue;
+        }
+        final Optional<Bytes> leaf = leafFor(storage, full, prefix, location, nodeHash);
+        if (leaf.isPresent()) {
+          return leaf;
+        }
       }
     }
     return Optional.empty();
+  }
+
+  private Optional<Bytes> firstKeyFrom(final SegmentIdentifier segment, final Bytes from) {
+    try (var stream = db.streamFromKey(segment, from.toArrayUnsafe())) {
+      return stream.findFirst().map(p -> Bytes.wrap(p.getKey()));
+    }
+  }
+
+  private boolean underLocation(final Bytes k, final Bytes prefix, final Bytes location) {
+    return k.size() >= prefix.size() + 32
+        && k.slice(0, prefix.size()).equals(prefix)
+        && CompactEncoding.bytesToPath(k.slice(prefix.size(), 32))
+            .slice(0, location.size())
+            .equals(location);
+  }
+
+  private Optional<Bytes> leafFor(
+      final boolean storage,
+      final Bytes full,
+      final Bytes prefix,
+      final Bytes location,
+      final Bytes32 nodeHash) {
+    final Optional<Bytes> value = valueAt(storage, full);
+    if (value.isEmpty()) {
+      return Optional.empty();
+    }
+    final Bytes path = CompactEncoding.bytesToPath(full.slice(prefix.size()));
+    final BytesValueRLPOutput out = new BytesValueRLPOutput();
+    out.startList();
+    out.writeBytes(CompactEncoding.encode(path.slice(location.size())));
+    if (storage) {
+      final BytesValueRLPOutput v = new BytesValueRLPOutput();
+      v.writeBytes(value.get().trimLeadingZeros());
+      out.writeBytes(v.encoded());
+    } else {
+      out.writeBytes(value.get());
+    }
+    out.endList();
+    final Bytes leaf = out.encoded();
+    return Hash.hash(leaf).getBytes().equals(nodeHash) ? Optional.of(leaf) : Optional.empty();
   }
 
   /**
