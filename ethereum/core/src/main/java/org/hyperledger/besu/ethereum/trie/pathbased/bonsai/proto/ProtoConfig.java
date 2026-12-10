@@ -41,6 +41,10 @@ public final class ProtoConfig {
   public static final boolean HISTORY_READS =
       VALUE_HISTORY && !Boolean.getBoolean("besu.proto.noHistoryReads");
 
+  /** Serve a block whose state Bonsai still caches in memory from that cache, not history. */
+  public static final boolean CACHED_LAYERS =
+      !"false".equals(System.getProperty("besu.proto.cachedLayers"));
+
   /** Threads writing history off the import thread, or 0 to write it inline. */
   public static final int ASYNC_HISTORY_THREADS = Integer.getInteger("besu.proto.asyncHistory", 0);
 

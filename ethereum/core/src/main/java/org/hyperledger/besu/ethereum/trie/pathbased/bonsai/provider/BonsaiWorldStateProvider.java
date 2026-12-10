@@ -274,6 +274,9 @@ public class BonsaiWorldStateProvider extends PathBasedWorldStateProvider {
         && !queryParams.shouldWorldStateUpdateHead()
         && header != null
         && header.getNumber() < blockchain.getChainHeadHeader().getNumber()
+        // a recent block's state still cached in memory is cheaper than history
+        && !(org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoConfig.CACHED_LAYERS
+            && worldStateCacheManager.contains(header.getBlockHash()))
         // history holds canonical blocks only, read against a head state at the chain head
         && blockchain
             .getBlockHashByNumber(header.getNumber())
