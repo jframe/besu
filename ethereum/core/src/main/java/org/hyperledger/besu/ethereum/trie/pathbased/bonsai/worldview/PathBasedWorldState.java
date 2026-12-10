@@ -112,6 +112,12 @@ public abstract class PathBasedWorldState
     return protoCapture;
   }
 
+  /** Records the nodes tries on this state load into {@code capture}, or stops with null. */
+  public void setProtoCapture(
+      final org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoNodeCapture capture) {
+    protoCapture = capture;
+  }
+
   private boolean deferTrieLog;
   private Runnable trieLogWrite = () -> {};
 

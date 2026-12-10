@@ -37,6 +37,12 @@ public final class ProtoNodeCapture {
     written.put(key, node);
   }
 
+  /** Adds what another computation of the same block captured. */
+  public void addAll(final ProtoNodeCapture other) {
+    other.loaded.forEach(loaded::putIfAbsent);
+    written.putAll(other.written);
+  }
+
   public Map<Bytes, Bytes> loaded() {
     return loaded;
   }

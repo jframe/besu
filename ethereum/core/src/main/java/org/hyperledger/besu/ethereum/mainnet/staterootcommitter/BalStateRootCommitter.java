@@ -28,8 +28,11 @@ import org.hyperledger.besu.ethereum.rlp.RLP;
 import org.hyperledger.besu.ethereum.trie.MerkleTrie;
 import org.hyperledger.besu.ethereum.trie.common.PatriciaTrieAccountValue;
 import org.hyperledger.besu.ethereum.trie.common.StateRootMismatchException;
+import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoConfig;
+import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoNodeCapture;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.storage.trienode.TrieNodeKey;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.worldview.BonsaiWorldState;
+import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.worldview.PathBasedWorldState;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.worldview.accumulator.BonsaiWorldStateUpdateAccumulator;
 import org.hyperledger.besu.ethereum.worldstate.WorldStateQueryParams;
 import org.hyperledger.besu.evm.worldstate.WorldUpdater;
@@ -133,6 +136,13 @@ public final class BalStateRootCommitter implements StateRootCommitter {
     if (blockHeader != null && !result.root().equals(blockHeader.getStateRoot())) {
       throw new StateRootMismatchException(blockHeader.getStateRoot(), result.root());
     }
+    // the background tries ran on the parent state, so their nodes join this persist's capture
+    if (result.capture() != null && worldState instanceof PathBasedWorldState pathBased) {
+      final ProtoNodeCapture capture = pathBased.getProtoCapture();
+      if (capture != null) {
+        capture.addAll(result.capture());
+      }
+    }
     return StateRootComputations.pathBased(result.root(), result.writes());
   }
 
@@ -141,7 +151,7 @@ public final class BalStateRootCommitter implements StateRootCommitter {
       final BlockAccessListAccountLookup accountLookup,
       final boolean storageFrozen) {
     if (accountLookup.isEmpty()) {
-      return new BackgroundResult(worldState.getWorldStateRootHash(), List.of(), Map.of());
+      return new BackgroundResult(worldState.getWorldStateRootHash(), List.of(), Map.of(), null);
     }
     return new BalComputation(worldState, accountLookup, storageFrozen).execute();
   }
@@ -210,11 +220,13 @@ public final class BalStateRootCommitter implements StateRootCommitter {
    * @param writes deferred KV writes to apply at persist time (empty when storage is frozen)
    * @param storageRoots new per-account storage roots, patched into the EVM accumulator by {@link
    *     #compute}
+   * @param capture the trie nodes loaded and written, when the prototype keeps node history
    */
   private record BackgroundResult(
       Hash root,
       List<StateRootComputations.UpdaterWrite> writes,
-      Map<Address, Hash> storageRoots) {}
+      Map<Address, Hash> storageRoots,
+      ProtoNodeCapture capture) {}
 
   private static final class BalComputation {
 
@@ -223,6 +235,10 @@ public final class BalStateRootCommitter implements StateRootCommitter {
 
     /** Strategy that persists deferred writes, or drops them when storage is frozen. */
     private final WriteSink sink;
+
+    /** The nodes the tries load and write, for node history; null when none is kept. */
+    private final ProtoNodeCapture capture =
+        ProtoConfig.NODE_HISTORY_ON ? new ProtoNodeCapture() : null;
 
     /** Lock-free queue; storage futures and account resolution may append concurrently. */
     private final ConcurrentLinkedQueue<StateRootComputations.UpdaterWrite> writes =
@@ -256,6 +272,7 @@ public final class BalStateRootCommitter implements StateRootCommitter {
      * </ol>
      */
     BackgroundResult execute() {
+      worldState.setProtoCapture(capture);
       final MerkleTrie<Bytes, Bytes> accountTrie = worldState.createAccountStateTrie();
 
       // Step 1: for every account with storage changes, launch a storage future eagerly so
@@ -285,10 +302,35 @@ public final class BalStateRootCommitter implements StateRootCommitter {
       }
 
       // Step 3: commit the account trie.
-      sink.commitTrie(
-          accountTrie, (location, hash, value) -> u -> u.putTrieNode(location, hash, value));
+      commitTrie(
+          accountTrie,
+          location -> location,
+          (location, hash, value) -> u -> u.putTrieNode(location, hash, value));
       return new BackgroundResult(
-          Hash.wrap(accountTrie.getRootHash()), new ArrayList<>(writes), storageRoots);
+          Hash.wrap(accountTrie.getRootHash()), new ArrayList<>(writes), storageRoots, capture);
+    }
+
+    /**
+     * Commits through the sink, recording the written nodes when node history is kept. A frozen
+     * sink skips the commit, but a block run on frozen storage is the one whose history is kept, so
+     * the commit still runs, in memory.
+     */
+    private void commitTrie(
+        final MerkleTrie<Bytes, Bytes> trie,
+        final java.util.function.Function<Bytes, Bytes> keyOf,
+        final TrieWriteOf writeOf) {
+      if (capture == null) {
+        sink.commitTrie(trie, writeOf);
+      } else if (sink.isFrozen()) {
+        trie.commit((location, hash, value) -> capture.written(keyOf.apply(location), value));
+      } else {
+        sink.commitTrie(
+            trie,
+            (location, hash, value) -> {
+              capture.written(keyOf.apply(location), value);
+              return writeOf.apply(location, hash, value);
+            });
+      }
     }
 
     private Optional<Bytes> resolveAccount(
@@ -385,8 +427,9 @@ public final class BalStateRootCommitter implements StateRootCommitter {
         }
       }
 
-      sink.commitTrie(
+      commitTrie(
           storageTrie,
+          location -> TrieNodeKey.of(accountHash, location),
           (location, nodeHash, value) ->
               u -> u.putTrieNode(TrieNodeKey.of(accountHash, location), nodeHash, value));
       return Hash.wrap(storageTrie.getRootHash());
