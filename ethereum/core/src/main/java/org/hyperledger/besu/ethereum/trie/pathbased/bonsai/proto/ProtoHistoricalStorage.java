@@ -32,6 +32,7 @@ import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.storage.cache.FlatDbC
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.storage.trienode.TrieNodeKey;
 import org.hyperledger.besu.plugin.services.storage.SegmentIdentifier;
 import org.hyperledger.besu.plugin.services.storage.SegmentedKeyValueStorage;
+import org.hyperledger.besu.plugin.services.storage.SnappedKeyValueStorage;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -51,18 +52,23 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
   private final long block;
   private final ProtoHistory.Canonical canonical;
 
+  /**
+   * Reads everything through {@code snapshot}, which this storage closes, so the head and history
+   * it sees stay those of one moment.
+   */
   public ProtoHistoricalStorage(
       final BonsaiWorldStateKeyValueStorage head,
+      final SnappedKeyValueStorage snapshot,
       final long block,
       final ProtoHistory.Canonical canonical) {
     super(
         head.getFlatDbStrategyProvider(),
-        head.getComposedWorldStateStorage(),
+        snapshot,
         head.getTrieLogStorage(),
         FlatDbCacheManager.NO_OP_CACHE,
         0,
         head.getTrieNodeStrategy());
-    this.db = head.getComposedWorldStateStorage();
+    this.db = snapshot;
     this.block = block;
     this.canonical = canonical;
   }
@@ -351,7 +357,12 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
   }
 
   @Override
-  public void close() {
-    // shares the head's storage
+  public synchronized void close() {
+    // the trie log storage is the head's; only the snapshot is ours
+    try {
+      db.close();
+    } catch (final java.io.IOException e) {
+      throw new java.io.UncheckedIOException(e);
+    }
   }
 }

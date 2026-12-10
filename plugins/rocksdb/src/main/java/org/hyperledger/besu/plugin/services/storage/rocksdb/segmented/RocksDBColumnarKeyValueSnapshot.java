@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
@@ -44,6 +45,7 @@ import org.rocksdb.OptimisticTransactionDB;
 import org.rocksdb.ReadOptions;
 import org.rocksdb.RocksDBException;
 import org.rocksdb.RocksIterator;
+import org.rocksdb.Slice;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -136,6 +138,30 @@ public class RocksDBColumnarKeyValueSnapshot
       return Optional.of(rocksIterator)
           .filter(AbstractRocksIterator::isValid)
           .map(it -> new NearestKeyValue(Bytes.of(it.key()), Optional.of(it.value())));
+    }
+  }
+
+  @Override
+  public void visitFrom(
+      final SegmentIdentifier segmentIdentifier,
+      final byte[] startKey,
+      final byte[] endKey,
+      final BiPredicate<byte[], byte[]> visitor) {
+    throwIfClosed();
+    // bounded like the live storage's walk, so RocksDB loads no blocks past the end key
+    try (final Slice upper = new Slice(endKey);
+        final ReadOptions options =
+            new ReadOptions()
+                .setVerifyChecksums(false)
+                .setSnapshot(snapshot.getSnapshot())
+                .setIterateUpperBound(upper);
+        final RocksIterator it =
+            db.newIterator(columnFamilyMapper.apply(segmentIdentifier), options)) {
+      for (it.seek(startKey); it.isValid(); it.next()) {
+        if (!visitor.test(it.key(), it.value())) {
+          return;
+        }
+      }
     }
   }
 

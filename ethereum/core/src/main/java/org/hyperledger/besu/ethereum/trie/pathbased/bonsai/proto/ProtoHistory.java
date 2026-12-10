@@ -14,6 +14,7 @@
  */
 package org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.hyperledger.besu.ethereum.storage.keyvalue.KeyValueSegmentIdentifier.PROTO_ACCOUNT_HISTORY;
 import static org.hyperledger.besu.ethereum.storage.keyvalue.KeyValueSegmentIdentifier.PROTO_NODE_HISTORY;
 import static org.hyperledger.besu.ethereum.storage.keyvalue.KeyValueSegmentIdentifier.PROTO_STORAGE_HISTORY;
@@ -29,6 +30,8 @@ import org.hyperledger.besu.plugin.data.BlockHeader;
 import org.hyperledger.besu.plugin.services.storage.SegmentIdentifier;
 import org.hyperledger.besu.plugin.services.storage.SegmentedKeyValueStorage;
 import org.hyperledger.besu.plugin.services.storage.SegmentedKeyValueStorageTransaction;
+import org.hyperledger.besu.plugin.services.storage.SnappableKeyValueStorage;
+import org.hyperledger.besu.plugin.services.storage.SnappedKeyValueStorage;
 import org.hyperledger.besu.plugin.services.trielogs.TrieLog;
 
 import java.util.HashSet;
@@ -106,6 +109,96 @@ public final class ProtoHistory {
   // blocks whose history is queued or being written, with a count for forks at the same height
   private static final TreeMap<Long, Integer> QUEUED = new TreeMap<>();
 
+  // Coverage, kept beside the history: from LOW up, every executed block's history is written, and
+  // HIGH is the block below which nothing is queued. Short keys never match a history read, whose
+  // keys are a 32 byte hash and a 12 byte suffix.
+  private static final byte[] COVERAGE_LOW =
+      Bytes.wrap("proto-coverage-low".getBytes(UTF_8)).toArrayUnsafe();
+  private static final byte[] COVERAGE_HIGH =
+      Bytes.wrap("proto-coverage-high".getBytes(UTF_8)).toArrayUnsafe();
+  // guarded by QUEUED
+  private static boolean coverageChecked;
+  private static long highestWritten = -1;
+  private static long persistedHigh = -1;
+
+  /** The lowest block a past read may ask for, as stored in {@code db}: reads below it error. */
+  public static long lowestReadable(final SegmentedKeyValueStorage db) {
+    // a read at b needs the history of every block after b
+    return db.get(PROTO_ACCOUNT_HISTORY, COVERAGE_LOW)
+        .map(v -> Bytes.wrap(v).toLong() - 1)
+        .orElse(0L);
+  }
+
+  private static void putLong(
+      final SegmentedKeyValueStorage db, final byte[] key, final long value) {
+    final SegmentedKeyValueStorageTransaction tx = db.startTransaction();
+    tx.put(PROTO_ACCOUNT_HISTORY, key, Bytes.ofUnsignedLong(value).toArrayUnsafe());
+    tx.commit();
+  }
+
+  // Before the first block after startup: a gap since the last covered block, from a crash or a
+  // sync that wrote no history, moves the low end up to this block. Guarded by QUEUED.
+  private static void checkCoverage(final SegmentedKeyValueStorage db, final long number) {
+    if (coverageChecked) {
+      return;
+    }
+    coverageChecked = true;
+    final Optional<Long> low =
+        db.get(PROTO_ACCOUNT_HISTORY, COVERAGE_LOW).map(v -> Bytes.wrap(v).toLong());
+    final Optional<Long> high =
+        db.get(PROTO_ACCOUNT_HISTORY, COVERAGE_HIGH).map(v -> Bytes.wrap(v).toLong());
+    persistedHigh = high.orElse(-1L);
+    highestWritten = persistedHigh;
+    if (low.isEmpty()) {
+      // history written before coverage was kept is assumed complete
+      final boolean legacy;
+      try (var entries = db.streamKeys(PROTO_NODE_HISTORY)) {
+        legacy = entries.findAny().isPresent();
+      }
+      putLong(db, COVERAGE_LOW, legacy ? 0 : number);
+      LOG.info("proto history coverage starts at block {}", legacy ? 0 : number);
+    } else if (high.isPresent() && number > high.get() + 1) {
+      putLong(db, COVERAGE_LOW, number);
+      LOG.warn(
+          "proto history has no blocks {} to {}, past reads below block {} now fail",
+          high.get() + 1,
+          number - 1,
+          number - 1);
+    }
+  }
+
+  // After a block's history is written or has failed. Guarded by QUEUED.
+  private static void coverageAfter(
+      final SegmentedKeyValueStorage db, final long number, final boolean failed) {
+    if (failed) {
+      // reads at the failed block or above don't need its history
+      putLong(db, COVERAGE_LOW, number + 1);
+      LOG.error("proto history for block {} is missing, past reads below it now fail", number);
+    }
+    highestWritten = Math.max(highestWritten, number);
+    final long high =
+        QUEUED.isEmpty() ? highestWritten : Math.min(highestWritten, QUEUED.firstKey() - 1);
+    if (high > persistedHigh) {
+      putLong(db, COVERAGE_HIGH, high);
+      persistedHigh = high;
+    }
+  }
+
+  /**
+   * A snapshot that holds the history of every block after {@code block} up to the snapshot's own
+   * head, or empty if history for some of those blocks is still being written. Taken while no write
+   * of a block above {@code block} is in flight, so none can land half in the snapshot.
+   */
+  public static Optional<SnappedKeyValueStorage> snapshotFor(
+      final SnappableKeyValueStorage db, final long block, final long head) {
+    synchronized (QUEUED) {
+      if (!QUEUED.subMap(block, false, head, true).isEmpty()) {
+        return Optional.empty();
+      }
+      return Optional.of(db.takeSnapshot());
+    }
+  }
+
   /** Writes the block's history, on the writer pool if there is one. */
   public static void submit(
       final SegmentedKeyValueStorage db,
@@ -113,22 +206,37 @@ public final class ProtoHistory {
       final TrieLog trieLog,
       final ProtoNodeCapture capture) {
     if (WRITERS == null) {
-      write(db, header, trieLog, capture);
+      synchronized (QUEUED) {
+        checkCoverage(db, header.getNumber());
+      }
+      boolean failed = true;
+      try {
+        write(db, header, trieLog, capture);
+        failed = false;
+      } finally {
+        synchronized (QUEUED) {
+          coverageAfter(db, header.getNumber(), failed);
+        }
+      }
       return;
     }
     final long number = header.getNumber();
     synchronized (QUEUED) {
+      checkCoverage(db, number);
       QUEUED.merge(number, 1, Integer::sum);
     }
     WRITERS.execute(
         () -> {
+          boolean failed = false;
           try {
             write(db, header, trieLog, capture);
           } catch (final RuntimeException e) {
+            failed = true;
             LOG.error("proto history write failed for block {}", number, e);
           } finally {
             synchronized (QUEUED) {
               QUEUED.computeIfPresent(number, (k, c) -> c == 1 ? null : c - 1);
+              coverageAfter(db, number, failed);
               QUEUED.notifyAll();
             }
           }

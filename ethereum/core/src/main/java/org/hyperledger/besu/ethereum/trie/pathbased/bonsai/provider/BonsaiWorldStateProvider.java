@@ -289,25 +289,16 @@ public class BonsaiWorldStateProvider extends PathBasedWorldStateProvider {
             .getWorldStateBlockHash()
             .filter(h -> h.equals(blockchain.getChainHeadHash()))
             .isPresent()) {
-      org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistory.awaitWrittenAbove(
-          header.getNumber());
+      final java.util.Optional<
+              org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistoricalStorage>
+          storage = openHistory(header.getNumber());
+      if (storage.isEmpty()) {
+        // no consistent view of history: no answer rather than a wrong one
+        return java.util.Optional.empty();
+      }
       final BonsaiWorldState ws =
           new BonsaiWorldState(
-              new org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistoricalStorage(
-                  worldStateKeyValueStorage,
-                  header.getNumber(),
-                  (number, tag) ->
-                      blockchain
-                          .getBlockHashByNumber(number)
-                          .filter(
-                              h ->
-                                  h.getBytes()
-                                      .slice(
-                                          0,
-                                          org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto
-                                              .ProtoHistory.TAG_BYTES)
-                                      .equals(tag))
-                          .isPresent()),
+              storage.get(),
               org.hyperledger.besu.ethereum.trie.pathbased.bonsai.worldview.accumulator.preload
                   .NoOpBonsaiCachedMerkleTrieLoader.INSTANCE,
               worldStateCacheManager,
@@ -323,5 +314,63 @@ public class BonsaiWorldStateProvider extends PathBasedWorldStateProvider {
       return java.util.Optional.of(ws.freezeInPlace());
     }
     return super.getWorldState(queryParams);
+  }
+
+  /**
+   * A view of the state at {@code block} on a snapshot that holds the head and the history of every
+   * block after {@code block} up to that head, so a block landing mid read can't leak into it.
+   * Empty when history below the block is not kept, or is still being written.
+   */
+  private java.util.Optional<
+          org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistoricalStorage>
+      openHistory(final long block) {
+    for (int attempt = 0; attempt < 50; attempt++) {
+      final Hash headHash = blockchain.getChainHeadHash();
+      final long headNumber = blockchain.getChainHeadHeader().getNumber();
+      org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistory.awaitWrittenAbove(
+          block);
+      final java.util.Optional<org.hyperledger.besu.plugin.services.storage.SnappedKeyValueStorage>
+          snapshot =
+              org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistory.snapshotFor(
+                  (org.hyperledger.besu.plugin.services.storage.SnappableKeyValueStorage)
+                      worldStateKeyValueStorage.getComposedWorldStateStorage(),
+                  block,
+                  headNumber);
+      if (snapshot.isEmpty()) {
+        continue;
+      }
+      final var storage =
+          new org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistoricalStorage(
+              worldStateKeyValueStorage, snapshot.get(), block, this::isCanonical);
+      if (storage.getWorldStateBlockHash().filter(headHash::equals).isEmpty()) {
+        // the head moved after it was read: look again
+        storage.close();
+        continue;
+      }
+      if (block
+          < org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistory.lowestReadable(
+              snapshot.get())) {
+        storage.close();
+        LOG.debug("No history kept for block {}", block);
+        return java.util.Optional.empty();
+      }
+      return java.util.Optional.of(storage);
+    }
+    LOG.debug("History above block {} is still being written", block);
+    return java.util.Optional.empty();
+  }
+
+  private boolean isCanonical(final long number, final Bytes tag) {
+    return blockchain
+        .getBlockHashByNumber(number)
+        .filter(
+            h ->
+                h.getBytes()
+                    .slice(
+                        0,
+                        org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistory
+                            .TAG_BYTES)
+                    .equals(tag))
+        .isPresent();
   }
 }
