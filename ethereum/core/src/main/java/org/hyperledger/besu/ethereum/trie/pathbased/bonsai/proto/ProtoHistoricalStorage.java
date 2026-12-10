@@ -169,9 +169,14 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
       return Optional.empty();
     }
     Optional<Bytes> node = newest[0] != null ? Optional.of(newest[0]) : head;
-    while (!patches.isEmpty() && node.isPresent()) {
-      final Bytes patch = patches.pop();
-      node = node.map(n -> BinaryDiffCodec.apply(n, patch));
+    try {
+      while (!patches.isEmpty() && node.isPresent()) {
+        final Bytes patch = patches.pop();
+        node = node.map(n -> BinaryDiffCodec.apply(n, patch));
+      }
+    } catch (final IllegalArgumentException e) {
+      // a diff from a reorged-out fork doesn't fit its base: a miss, so the caller walks canonical
+      return Optional.empty();
     }
     return node;
   }
