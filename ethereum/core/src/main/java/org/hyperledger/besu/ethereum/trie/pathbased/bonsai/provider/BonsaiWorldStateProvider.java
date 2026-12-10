@@ -324,7 +324,12 @@ public class BonsaiWorldStateProvider extends PathBasedWorldStateProvider {
   private java.util.Optional<
           org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistoricalStorage>
       openHistory(final long block) {
-    for (int attempt = 0; attempt < 50; attempt++) {
+    // a reorg moves the head through several states, so retry for a while rather than a few times
+    final long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    for (int attempt = 0; System.nanoTime() < deadline; attempt++) {
+      if (attempt > 0) {
+        java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+      }
       final Hash headHash = blockchain.getChainHeadHash();
       final long headNumber = blockchain.getChainHeadHeader().getNumber();
       org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistory.awaitWrittenAbove(
