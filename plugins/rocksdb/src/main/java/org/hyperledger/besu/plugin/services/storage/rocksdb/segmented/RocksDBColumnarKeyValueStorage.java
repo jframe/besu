@@ -53,6 +53,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -82,6 +83,7 @@ import org.rocksdb.ReadOptions;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
 import org.rocksdb.RocksIterator;
+import org.rocksdb.Slice;
 import org.rocksdb.Statistics;
 import org.rocksdb.Status;
 import org.rocksdb.TransactionDBOptions;
@@ -716,6 +718,25 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
     return RocksDbIterator.create(rocksIterator)
         .toStream()
         .takeWhile(e -> endKeyBytes.compareTo(Bytes.wrap(e.getKey())) >= 0);
+  }
+
+  @Override
+  public void visitFrom(
+      final SegmentIdentifier segmentIdentifier,
+      final byte[] startKey,
+      final byte[] endKey,
+      final BiPredicate<byte[], byte[]> visitor) {
+    // the bound keeps RocksDB from loading blocks past it; stepping only on demand reads no further
+    try (final Slice upper = new Slice(endKey);
+        final ReadOptions options = new ReadOptions().setIterateUpperBound(upper);
+        final RocksIterator it =
+            getDB().newIterator(safeColumnHandle(segmentIdentifier), options)) {
+      for (it.seek(startKey); it.isValid(); it.next()) {
+        if (!visitor.test(it.key(), it.value())) {
+          return;
+        }
+      }
+    }
   }
 
   @Override

@@ -33,7 +33,9 @@ import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.storage.trienode.Trie
 import org.hyperledger.besu.plugin.services.storage.SegmentIdentifier;
 import org.hyperledger.besu.plugin.services.storage.SegmentedKeyValueStorage;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
@@ -65,15 +67,17 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
     this.canonical = canonical;
   }
 
-  // empty: no canonical change after the block, so the head value holds; else the raw value then
-  private Optional<byte[]> history(final SegmentIdentifier segment, final Bytes key) {
-    return ProtoHistory.canonicalAfter(db, segment, key, block, canonical)
-        .map(n -> n.value().orElse(new byte[0]));
+  private Optional<Bytes> valueAt(final boolean storage, final Bytes key) {
+    return valueAt(storage, key, canonical);
   }
 
-  private Optional<Bytes> valueAt(final boolean storage, final Bytes key) {
+  private Optional<Bytes> valueAt(
+      final boolean storage, final Bytes key, final ProtoHistory.Canonical canonical) {
+    // empty: no canonical change after the block, so the head value holds; else the raw value then
     final Optional<byte[]> prior =
-        history(storage ? PROTO_STORAGE_HISTORY : PROTO_ACCOUNT_HISTORY, key);
+        ProtoHistory.canonicalAfter(
+                db, storage ? PROTO_STORAGE_HISTORY : PROTO_ACCOUNT_HISTORY, key, block, canonical)
+            .map(n -> n.value().orElse(new byte[0]));
     if (prior.isPresent()) {
       return prior.get().length == 0 ? Optional.empty() : Optional.of(Bytes.wrap(prior.get()));
     }
@@ -127,13 +131,74 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
     };
   }
 
+  // The key's versions after the block, read in one bounded pass with no canonical checks: a hash
+  // mismatch sends the caller to check the versions it walked.
+  private Optional<Bytes> nodeAtFast(
+      final Bytes key, final Optional<Bytes> head, final List<Bytes> walked) {
+    final Bytes prefix = Bytes.concatenate(key, ProtoHistory.NODE_SEPARATOR);
+    final int keySize = prefix.size() + ProtoHistory.SUFFIX_BYTES;
+    final byte[] from = Bytes.concatenate(prefix, Bytes.ofUnsignedLong(block + 1)).toArrayUnsafe();
+    final byte[] to =
+        Bytes.concatenate(prefix, Bytes.repeat((byte) 0xff, ProtoHistory.SUFFIX_BYTES + 1))
+            .toArrayUnsafe();
+    final Deque<Bytes> patches = new ArrayDeque<>();
+    final Bytes[] newest = new Bytes[1];
+    final boolean[] absent = new boolean[1];
+    db.visitFrom(
+        PROTO_NODE_HISTORY,
+        from,
+        to,
+        (k, v) -> {
+          // past the key's versions: a storage trie node whose account hash starts with the prefix
+          if (k.length != keySize) {
+            return false;
+          }
+          walked.add(Bytes.wrap(k));
+          switch (v[0]) {
+            case 0 -> newest[0] = Bytes.wrap(v, 1, v.length - 1);
+            case 1 -> patches.push(Bytes.wrap(v, 1, v.length - 1));
+            default -> absent[0] = true;
+          }
+          return v[0] == 1;
+        });
+    if (absent[0]) {
+      return Optional.empty();
+    }
+    Optional<Bytes> node = newest[0] != null ? Optional.of(newest[0]) : head;
+    while (!patches.isEmpty() && node.isPresent()) {
+      final Bytes patch = patches.pop();
+      node = node.map(n -> BinaryDiffCodec.apply(n, patch));
+    }
+    return node;
+  }
+
+  private boolean allCanonical(final List<Bytes> walked, final int prefixSize) {
+    for (final Bytes k : walked) {
+      if (!canonical.isCanonical(
+          ProtoHistory.blockOf(k, prefixSize), k.slice(prefixSize + 8, ProtoHistory.TAG_BYTES))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   @Override
   public Optional<Bytes> getTrieNode(final Bytes key, final Bytes32 nodeHash) {
     if (nodeHash.equals(MerkleTrie.EMPTY_TRIE_NODE_HASH)) {
       return Optional.of(MerkleTrie.EMPTY_TRIE_NODE);
     }
-    final Optional<Bytes> node =
-        nodeAt(key, block).filter(n -> Hash.hash(n).getBytes().equals(nodeHash));
+    // a head node with the right hash is the node at the block: no history read
+    final Optional<Bytes> head = db.get(TRIE_BRANCH_STORAGE, key.toArrayUnsafe()).map(Bytes::wrap);
+    if (head.filter(n -> Hash.hash(n).getBytes().equals(nodeHash)).isPresent()) {
+      return head;
+    }
+    final List<Bytes> walked = new ArrayList<>();
+    Optional<Bytes> node =
+        nodeAtFast(key, head, walked).filter(n -> Hash.hash(n).getBytes().equals(nodeHash));
+    // a miss over canonical versions only is a leaf; otherwise a reorg left versions to skip
+    if (node.isEmpty() && !allCanonical(walked, key.size() + ProtoHistory.NODE_SEPARATOR.size())) {
+      node = nodeAt(key, block).filter(n -> Hash.hash(n).getBytes().equals(nodeHash));
+    }
     if (node.isPresent() || !ProtoConfig.LEAFLESS || TrieNodeKey.location(key).isEmpty()) {
       return node;
     }
@@ -162,6 +227,18 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
     for (int i = 0; i < location.size(); i++) {
       seek[prefix.size() + i / 2] |= (byte) (location.get(i) << (i % 2 == 0 ? 4 : 0));
     }
+    // the leaf's hash proves a value right, so the first pass skips canonical checks
+    return scanLeaf(storage, prefix, location, seek, nodeHash, (b, t) -> true)
+        .or(() -> scanLeaf(storage, prefix, location, seek, nodeHash, canonical));
+  }
+
+  private Optional<Bytes> scanLeaf(
+      final boolean storage,
+      final Bytes prefix,
+      final Bytes location,
+      final byte[] seek,
+      final Bytes32 nodeHash,
+      final ProtoHistory.Canonical canonical) {
     final Set<Bytes> tried = new LinkedHashSet<>();
     for (final SegmentIdentifier segment :
         storage
@@ -180,7 +257,7 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
         if (!tried.add(full)) {
           continue;
         }
-        final Optional<Bytes> leaf = leafFor(storage, full, prefix, location, nodeHash);
+        final Optional<Bytes> leaf = leafFor(storage, full, prefix, location, nodeHash, canonical);
         if (leaf.isPresent()) {
           return leaf;
         }
@@ -208,8 +285,9 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
       final Bytes full,
       final Bytes prefix,
       final Bytes location,
-      final Bytes32 nodeHash) {
-    final Optional<Bytes> value = valueAt(storage, full);
+      final Bytes32 nodeHash,
+      final ProtoHistory.Canonical canonical) {
+    final Optional<Bytes> value = valueAt(storage, full, canonical);
     if (value.isEmpty()) {
       return Optional.empty();
     }

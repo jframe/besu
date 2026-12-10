@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
@@ -248,6 +249,32 @@ public interface SegmentedKeyValueStorage extends Closeable {
    */
   Stream<Pair<byte[], byte[]>> streamFromKey(
       final SegmentIdentifier segmentIdentifier, final byte[] startKey, final byte[] endKey);
+
+  /**
+   * Visits entries from {@code startKey}, before {@code endKey}, while the visitor returns true. An
+   * implementation should read nothing past the last entry visited.
+   *
+   * @param segmentIdentifier The segment identifier to read.
+   * @param startKey The first key to visit, or the key after which entries are visited.
+   * @param endKey The exclusive upper bound.
+   * @param visitor Gets each key and value; returns false to stop.
+   */
+  default void visitFrom(
+      final SegmentIdentifier segmentIdentifier,
+      final byte[] startKey,
+      final byte[] endKey,
+      final BiPredicate<byte[], byte[]> visitor) {
+    final Bytes end = Bytes.wrap(endKey);
+    try (Stream<Pair<byte[], byte[]>> stream = streamFromKey(segmentIdentifier, startKey)) {
+      final java.util.Iterator<Pair<byte[], byte[]>> it = stream.iterator();
+      while (it.hasNext()) {
+        final Pair<byte[], byte[]> e = it.next();
+        if (end.compareTo(Bytes.wrap(e.getKey())) <= 0 || !visitor.test(e.getKey(), e.getValue())) {
+          return;
+        }
+      }
+    }
+  }
 
   /**
    * Stream keys.
