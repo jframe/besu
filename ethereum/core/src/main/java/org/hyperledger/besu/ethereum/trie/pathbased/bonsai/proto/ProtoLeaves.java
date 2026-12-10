@@ -74,30 +74,40 @@ public final class ProtoLeaves {
       final int shift = (i % 2 == 0) ? 4 : 0;
       seek[prefixSize + i / 2] |= (byte) (location.get(i) << shift);
     }
-    final Optional<SegmentedKeyValueStorage.NearestKeyValue> nearest =
-        storage.getNearestAfter(
-            isStorage ? ACCOUNT_STORAGE_STORAGE : ACCOUNT_INFO_STATE, Bytes.wrap(seek));
-    if (nearest.isEmpty() || nearest.get().value().isEmpty()) {
-      REBUILD_MISSES.increment();
-      return Optional.empty();
-    }
-    final Bytes flatKey = nearest.get().key();
-    if (flatKey.size() != prefixSize + Bytes32.SIZE) {
-      REBUILD_MISSES.increment();
-      return Optional.empty();
-    }
-    for (int i = 0; i < prefixSize; i++) {
-      if (flatKey.get(i) != key.get(i)) {
+    Bytes from = Bytes.wrap(seek);
+    Optional<SegmentedKeyValueStorage.NearestKeyValue> nearest;
+    Bytes flatKey;
+    Bytes path;
+    while (true) {
+      nearest =
+          storage.getNearestAfter(isStorage ? ACCOUNT_STORAGE_STORAGE : ACCOUNT_INFO_STATE, from);
+      if (nearest.isEmpty()) {
         REBUILD_MISSES.increment();
         return Optional.empty();
       }
-    }
-    final Bytes path = CompactEncoding.bytesToPath(flatKey.slice(prefixSize));
-    for (int i = 0; i < location.size(); i++) {
-      if (path.get(i) != location.get(i)) {
+      flatKey = nearest.get().key();
+      if (flatKey.size() != prefixSize + Bytes32.SIZE) {
         REBUILD_MISSES.increment();
         return Optional.empty();
       }
+      for (int i = 0; i < prefixSize; i++) {
+        if (flatKey.get(i) != key.get(i)) {
+          REBUILD_MISSES.increment();
+          return Optional.empty();
+        }
+      }
+      path = CompactEncoding.bytesToPath(flatKey.slice(prefixSize));
+      for (int i = 0; i < location.size(); i++) {
+        if (path.get(i) != location.get(i)) {
+          REBUILD_MISSES.increment();
+          return Optional.empty();
+        }
+      }
+      if (nearest.get().value().isPresent()) {
+        break;
+      }
+      // a rolled state's layer marks entries it deleted: the leaf is the next live one
+      from = Bytes.concatenate(flatKey, Bytes.of(0));
     }
     final Bytes flatValue = Bytes.wrap(nearest.get().value().get());
     final Bytes trieValue;
