@@ -31,6 +31,9 @@ public final class ProtoConfig {
   /** Keep leaves out of the trie store and rebuild them from the flat DB. */
   public static final boolean LEAFLESS = Boolean.getBoolean("besu.proto.leafless");
 
+  /** With the leafless trie, keep which key a leaf held when another node replaces it. */
+  public static final boolean LEAF_KEYS = LEAFLESS && Boolean.getBoolean("besu.proto.leafKeys");
+
   /** Store only the changed keys in a trie log. */
   public static final boolean SLIM_TRIE_LOG = Boolean.getBoolean("besu.proto.slimTrieLog");
 

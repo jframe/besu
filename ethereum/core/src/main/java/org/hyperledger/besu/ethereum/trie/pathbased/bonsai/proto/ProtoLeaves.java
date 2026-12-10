@@ -53,6 +53,13 @@ public final class ProtoLeaves {
     }
   }
 
+  /** A leaf's compact encoded path: the rest of its key below its location. */
+  public static Bytes path(final Bytes leaf) {
+    final RLPInput in = RLP.input(leaf);
+    in.enterList();
+    return in.readBytes();
+  }
+
   /** The leaf at {@code key}, built from the only flat entry under its location. */
   public static Optional<Bytes> rebuild(
       final SegmentedKeyValueStorage storage, final Bytes key, final Bytes32 nodeHash) {

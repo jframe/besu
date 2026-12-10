@@ -60,6 +60,7 @@ public final class ProtoHistory {
   private static final byte FULL = 0x00;
   private static final byte DIFF = 0x01;
   private static final byte ABSENT = 0x02;
+  public static final byte LEAF_KEY = 0x03;
   private static final int FULL_INTERVAL = 16;
   // 0x10 is never a nibble, so one node's versions sort together, apart from its children's
   public static final Bytes NODE_SEPARATOR = Bytes.of(0x10);
@@ -69,6 +70,7 @@ public final class ProtoHistory {
   private static final LongAdder DIFF_COUNT = new LongAdder();
   private static final LongAdder ABSENT_COUNT = new LongAdder();
   private static final LongAdder DROPPED_COUNT = new LongAdder();
+  private static final LongAdder LEAF_KEY_COUNT = new LongAdder();
   private static final LongAdder NODE_BYTES = new LongAdder();
 
   /** Whether the block with this number and hash tag is on the canonical chain. */
@@ -188,7 +190,8 @@ public final class ProtoHistory {
     BLOCKS.increment();
     if (header.getNumber() % 1000 == 0) {
       LOG.info(
-          "proto history block={} blocks={} nodes full={} diff={} absent={} dropped={} bytes={}"
+          "proto history block={} blocks={} nodes full={} diff={} absent={} dropped={} leafKeys={}"
+              + " bytes={}"
               + " leavesRebuilt={} rebuildMisses={}",
           header.getNumber(),
           BLOCKS.sum(),
@@ -196,6 +199,7 @@ public final class ProtoHistory {
           DIFF_COUNT.sum(),
           ABSENT_COUNT.sum(),
           DROPPED_COUNT.sum(),
+          LEAF_KEY_COUNT.sum(),
           NODE_BYTES.sum(),
           ProtoLeaves.REBUILT.sum(),
           ProtoLeaves.REBUILD_MISSES.sum());
@@ -269,13 +273,22 @@ public final class ProtoHistory {
       // leaves below the root have no history in the leafless trie, value history covers them;
       // a root that is a leaf is stored like any root
       final boolean leafless = ProtoConfig.LEAFLESS && depth > 0;
-      final boolean noPrior = prior == null || (leafless && ProtoLeaves.isLeaf(prior));
+      final boolean priorLeaf = leafless && prior != null && ProtoLeaves.isLeaf(prior);
+      final boolean noPrior = prior == null || priorLeaf;
       final boolean noNode = node == null || (leafless && ProtoLeaves.isLeaf(node));
-      if (noPrior && noNode) {
-        continue;
-      }
       final Bytes value;
-      if (noPrior) {
+      if (ProtoConfig.LEAF_KEYS && priorLeaf) {
+        // a leaf replaced by a branch or by another key's leaf: keep its key, so a past read
+        // rebuilds it from one value; a change of value alone is covered by value history
+        final Bytes path = ProtoLeaves.path(prior);
+        if (noNode && node != null && path.equals(ProtoLeaves.path(node))) {
+          continue;
+        }
+        value = Bytes.concatenate(Bytes.of(LEAF_KEY), path);
+        LEAF_KEY_COUNT.increment();
+      } else if (noPrior && noNode) {
+        continue;
+      } else if (noPrior) {
         value = Bytes.of(ABSENT);
         ABSENT_COUNT.increment();
       } else {

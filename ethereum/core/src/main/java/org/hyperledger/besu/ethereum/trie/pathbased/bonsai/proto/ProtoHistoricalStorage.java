@@ -134,7 +134,10 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
   // The key's versions after the block, read in one bounded pass with no canonical checks: a hash
   // mismatch sends the caller to check the versions it walked.
   private Optional<Bytes> nodeAtFast(
-      final Bytes key, final Optional<Bytes> head, final List<Bytes> walked) {
+      final Bytes key,
+      final Optional<Bytes> head,
+      final List<Bytes> walked,
+      final Bytes[] leafPath) {
     final Bytes prefix = Bytes.concatenate(key, ProtoHistory.NODE_SEPARATOR);
     final int keySize = prefix.size() + ProtoHistory.SUFFIX_BYTES;
     final byte[] from = Bytes.concatenate(prefix, Bytes.ofUnsignedLong(block + 1)).toArrayUnsafe();
@@ -157,11 +160,12 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
           switch (v[0]) {
             case 0 -> newest[0] = Bytes.wrap(v, 1, v.length - 1);
             case 1 -> patches.push(Bytes.wrap(v, 1, v.length - 1));
+            case ProtoHistory.LEAF_KEY -> leafPath[0] = Bytes.wrap(v, 1, v.length - 1);
             default -> absent[0] = true;
           }
           return v[0] == 1;
         });
-    if (absent[0]) {
+    if (absent[0] || leafPath[0] != null) {
       return Optional.empty();
     }
     Optional<Bytes> node = newest[0] != null ? Optional.of(newest[0]) : head;
@@ -193,8 +197,13 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
       return head;
     }
     final List<Bytes> walked = new ArrayList<>();
+    final Bytes[] leafPath = new Bytes[1];
     Optional<Bytes> node =
-        nodeAtFast(key, head, walked).filter(n -> Hash.hash(n).getBytes().equals(nodeHash));
+        nodeAtFast(key, head, walked, leafPath)
+            .filter(n -> Hash.hash(n).getBytes().equals(nodeHash));
+    if (leafPath[0] != null) {
+      node = leafFromKey(key, leafPath[0], nodeHash);
+    }
     // a miss over canonical versions only is a leaf; otherwise a reorg left versions to skip
     if (node.isEmpty() && !allCanonical(walked, key.size() + ProtoHistory.NODE_SEPARATOR.size())) {
       node = nodeAt(key, block).filter(n -> Hash.hash(n).getBytes().equals(nodeHash));
@@ -213,6 +222,20 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
   @Override
   public Optional<Bytes> getTrieNodeUnsafe(final Bytes key) {
     return nodeAt(key, block);
+  }
+
+  // the leaf a history entry named: its key's value at the block, checked against the hash
+  private Optional<Bytes> leafFromKey(final Bytes key, final Bytes path, final Bytes32 nodeHash) {
+    final boolean storage = TrieNodeKey.hasTriePrefix(key);
+    final Bytes prefix = storage ? TrieNodeKey.triePrefix(key) : Bytes.EMPTY;
+    final Bytes location = TrieNodeKey.location(key);
+    // a leaf's decoded path ends with the terminator, which pathToBytes expects
+    final Bytes nibbles = Bytes.concatenate(location, CompactEncoding.decode(path));
+    if (nibbles.size() != 65 || nibbles.get(64) != CompactEncoding.LEAF_TERMINATOR) {
+      return Optional.empty();
+    }
+    final Bytes full = Bytes.concatenate(prefix, CompactEncoding.pathToBytes(nibbles));
+    return leafFor(storage, full, prefix, location, nodeHash, (b, t) -> true);
   }
 
   // the leaf under a location is the only key there with a value at the block
