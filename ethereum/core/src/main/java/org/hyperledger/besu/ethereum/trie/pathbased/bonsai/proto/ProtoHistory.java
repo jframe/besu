@@ -131,7 +131,7 @@ public final class ProtoHistory {
 
   private static void putLong(
       final SegmentedKeyValueStorage db, final byte[] key, final long value) {
-    final SegmentedKeyValueStorageTransaction tx = db.startTransaction();
+    final SegmentedKeyValueStorageTransaction tx = db.startBatchTransaction();
     tx.put(PROTO_ACCOUNT_HISTORY, key, Bytes.ofUnsignedLong(value).toArrayUnsafe());
     tx.commit();
   }
@@ -280,13 +280,14 @@ public final class ProtoHistory {
     }
   }
 
-  /** Writes the block's value and node history in its own transaction. */
+  /** Writes the block's value and node history in one write batch. */
   public static void write(
       final SegmentedKeyValueStorage db,
       final BlockHeader header,
       final TrieLog trieLog,
       final ProtoNodeCapture capture) {
-    final SegmentedKeyValueStorageTransaction tx = db.startTransaction();
+    // each history key is written once, by one writer, so conflict checks would be wasted work
+    final SegmentedKeyValueStorageTransaction tx = db.startBatchTransaction();
     final Bytes suffix = suffix(header);
     if (ProtoConfig.VALUE_HISTORY) {
       writeValues(tx, trieLog, suffix);

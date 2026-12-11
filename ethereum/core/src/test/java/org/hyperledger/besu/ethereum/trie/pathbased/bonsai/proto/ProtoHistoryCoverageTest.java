@@ -63,7 +63,7 @@ class ProtoHistoryCoverageTest {
               return inv.callRealMethod();
             })
         .when(db)
-        .startTransaction();
+        .startBatchTransaction();
 
     // the first block after startup on an empty database starts coverage
     ProtoHistory.submit(db, new BlockHeaderTestFixture().number(5).buildHeader(), null, null);
