@@ -14,10 +14,18 @@
  */
 package org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto;
 
+import org.hyperledger.besu.datatypes.Hash;
+import org.hyperledger.besu.ethereum.rlp.RLP;
+import org.hyperledger.besu.ethereum.rlp.RLPInput;
+import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.storage.trienode.TrieNodeKey;
+
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.tuweni.bytes.Bytes;
+import org.apache.tuweni.bytes.Bytes32;
 
 /**
  * The trie nodes one state root computation loaded and wrote, keyed by trie node key. A written
@@ -25,6 +33,7 @@ import org.apache.tuweni.bytes.Bytes;
  * loaded node that was not written was dropped by the block.
  */
 public final class ProtoNodeCapture {
+  private static final int BRANCH_ITEMS = 17;
   private final Map<Bytes, Bytes> loaded = new ConcurrentHashMap<>();
   private final Map<Bytes, Bytes> written = new ConcurrentHashMap<>();
 
@@ -49,5 +58,52 @@ public final class ProtoNodeCapture {
 
   public Map<Bytes, Bytes> written() {
     return written;
+  }
+
+  /**
+   * Written nodes no written node references. A changed node's parent changes too, so a node in the
+   * new trie is referenced by a written node or is a root; the parallel trie also writes a child
+   * before folding it into its parent extension, leaving it unreached.
+   */
+  public Set<Bytes> stale() {
+    final Set<Bytes> referenced = new HashSet<>();
+    written.values().forEach(node -> addChildHashes(node, referenced));
+    final Set<Bytes> stale = new HashSet<>();
+    written.forEach(
+        (key, node) -> {
+          if (!TrieNodeKey.location(key).isEmpty()
+              && !referenced.contains(Hash.hash(node).getBytes())) {
+            stale.add(key);
+          }
+        });
+    return stale;
+  }
+
+  private static void addChildHashes(final Bytes node, final Set<Bytes> out) {
+    final RLPInput in = RLP.input(node);
+    final int items = in.enterList();
+    if (items == BRANCH_ITEMS) {
+      for (int i = 0; i < BRANCH_ITEMS - 1; i++) {
+        addIfHash(in, out);
+      }
+    } else if (items == 2) {
+      final Bytes path = in.readBytes();
+      // an extension's flag nibble is 0 or 1; a leaf has no child
+      if (!path.isEmpty() && (path.get(0) & 0xf0) < 0x20) {
+        addIfHash(in, out);
+      }
+    }
+  }
+
+  private static void addIfHash(final RLPInput in, final Set<Bytes> out) {
+    if (in.nextIsList()) {
+      // an embedded child is under 32 bytes, too short to hold a hash
+      in.skipNext();
+      return;
+    }
+    final Bytes child = in.readBytes();
+    if (child.size() == Bytes32.SIZE) {
+      out.add(child);
+    }
   }
 }

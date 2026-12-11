@@ -72,6 +72,7 @@ public final class ProtoHistory {
   private static final LongAdder FULL_COUNT = new LongAdder();
   private static final LongAdder DIFF_COUNT = new LongAdder();
   private static final LongAdder ABSENT_COUNT = new LongAdder();
+  private static final LongAdder STALE_COUNT = new LongAdder();
   private static final LongAdder DROPPED_COUNT = new LongAdder();
   private static final LongAdder LEAF_KEY_COUNT = new LongAdder();
   private static final LongAdder NODE_BYTES = new LongAdder();
@@ -299,7 +300,8 @@ public final class ProtoHistory {
     BLOCKS.increment();
     if (header.getNumber() % 1000 == 0) {
       LOG.info(
-          "proto history block={} blocks={} nodes full={} diff={} absent={} dropped={} leafKeys={}"
+          "proto history block={} blocks={} nodes full={} diff={} absent={} dropped={} stale={}"
+              + " leafKeys={}"
               + " bytes={}"
               + " leavesRebuilt={} rebuildMisses={}",
           header.getNumber(),
@@ -308,6 +310,7 @@ public final class ProtoHistory {
           DIFF_COUNT.sum(),
           ABSENT_COUNT.sum(),
           DROPPED_COUNT.sum(),
+          STALE_COUNT.sum(),
           LEAF_KEY_COUNT.sum(),
           NODE_BYTES.sum(),
           ProtoLeaves.REBUILT.sum(),
@@ -369,13 +372,16 @@ public final class ProtoHistory {
       final Bytes suffix) {
     final Set<Bytes> keys = new HashSet<>(capture.written().keySet());
     keys.addAll(capture.loaded().keySet());
+    // a stale write isn't the node's next version: the node was dropped, so keep its prior whole
+    final Set<Bytes> stale = capture.stale();
+    STALE_COUNT.add(stale.size());
     for (final Bytes key : keys) {
       final int depth = TrieNodeKey.location(key).size();
       if (ProtoConfig.NODE_HISTORY_DEPTH >= 0 && depth > ProtoConfig.NODE_HISTORY_DEPTH) {
         continue;
       }
       final Bytes prior = capture.loaded().get(key);
-      final Bytes node = capture.written().get(key);
+      final Bytes node = stale.contains(key) ? null : capture.written().get(key);
       if (prior != null && prior.equals(node)) {
         continue;
       }
