@@ -16,11 +16,14 @@ package org.hyperledger.besu.ethereum.trie.pathbased.bonsai.worldview.accumulato
 
 import org.hyperledger.besu.datatypes.Address;
 
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Set;
 
 /** Immutable snapshot of addresses whose state was modified by a single committed transaction. */
 public record CommittedTransactionChanges(Set<Address> changedAddresses) {
   public CommittedTransactionChanges(final Set<Address> changedAddresses) {
-    this.changedAddresses = Set.copyOf(changedAddresses);
+    // Not Set.copyOf: its open addressing degrades to quadratic on clustered Address hash codes.
+    this.changedAddresses = Collections.unmodifiableSet(new HashSet<>(changedAddresses));
   }
 }
