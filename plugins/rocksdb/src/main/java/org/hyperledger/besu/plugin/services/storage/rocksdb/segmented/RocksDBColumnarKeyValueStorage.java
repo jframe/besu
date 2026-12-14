@@ -370,10 +370,16 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
                 ? ROCKSDB_BLOCKCACHE_SIZE_HIGH_SPEC
                 : config.getCacheCapacity());
     blockCaches.add(cache);
+    // history is read by seeks, which can't use whole key blooms, and its blooms took 8 GiB on
+    // mainnet
+    final boolean noBloom =
+        Boolean.getBoolean("besu.proto.historyNoBloom")
+            && segment.getName().startsWith("PROTO_")
+            && segment.getName().endsWith("_HISTORY");
     return new BlockBasedTableConfig()
         .setFormatVersion(ROCKSDB_FORMAT_VERSION)
         .setBlockCache(cache)
-        .setFilterPolicy(new BloomFilter(10, false))
+        .setFilterPolicy(noBloom ? null : new BloomFilter(10, false))
         .setCacheIndexAndFilterBlocks(segment.isCacheIndexAndFilterBlocks())
         .setBlockSize(ROCKSDB_BLOCK_SIZE);
   }
