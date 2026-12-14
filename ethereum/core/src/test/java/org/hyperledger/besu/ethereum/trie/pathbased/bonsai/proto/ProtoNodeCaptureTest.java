@@ -107,6 +107,14 @@ class ProtoNodeCaptureTest {
     assertThat(capture.stale()).isEmpty();
   }
 
+  @Test
+  void emptiedStorageTrieRootIsNotAList() {
+    final ProtoNodeCapture capture = new ProtoNodeCapture();
+    capture.written(TrieNodeKey.of(ACCOUNT, Bytes.EMPTY), MerkleTrie.EMPTY_TRIE_NODE);
+
+    assertThat(capture.stale()).isEmpty();
+  }
+
   private ProtoNodeCapture removeAndCommit(final MerkleTrie<Bytes, Bytes> trie) {
     trie.remove(COLLAPSING);
     return commit(trie);

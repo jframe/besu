@@ -81,6 +81,10 @@ public final class ProtoNodeCapture {
 
   private static void addChildHashes(final Bytes node, final Set<Bytes> out) {
     final RLPInput in = RLP.input(node);
+    // an emptied storage trie writes the empty node as its root, which has no children
+    if (!in.nextIsList()) {
+      return;
+    }
     final int items = in.enterList();
     if (items == BRANCH_ITEMS) {
       for (int i = 0; i < BRANCH_ITEMS - 1; i++) {
