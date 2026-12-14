@@ -387,6 +387,15 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
   private static DBOptions createGlobalOptions(
       final RocksDBConfiguration configuration, final Statistics stats) {
     final DBOptions options = new DBOptions();
+    // prototype knobs: two compaction jobs can't keep up with the history tables on mainnet
+    final int maxBackgroundJobs = Integer.getInteger("besu.rocksdb.maxBackgroundJobs", 0);
+    if (maxBackgroundJobs > 0) {
+      options.setMaxBackgroundJobs(maxBackgroundJobs);
+    }
+    final int maxSubcompactions = Integer.getInteger("besu.rocksdb.maxSubcompactions", 0);
+    if (maxSubcompactions > 0) {
+      options.setMaxSubcompactions(maxSubcompactions);
+    }
     return options
         .setCreateIfMissing(true)
         .setMaxOpenFiles(configuration.getMaxOpenFiles())
