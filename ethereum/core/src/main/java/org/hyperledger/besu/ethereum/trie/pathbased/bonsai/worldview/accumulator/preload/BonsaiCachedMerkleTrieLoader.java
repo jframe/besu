@@ -21,6 +21,7 @@ import org.hyperledger.besu.datatypes.Hash;
 import org.hyperledger.besu.datatypes.StorageSlotKey;
 import org.hyperledger.besu.ethereum.trie.MerkleTrie;
 import org.hyperledger.besu.ethereum.trie.MerkleTrieException;
+import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoLeaves;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.storage.BonsaiWorldStateKeyValueStorage;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.storage.StorageSubscriber;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.storage.trienode.TrieNodeKey;
@@ -84,6 +85,8 @@ public class BonsaiCachedMerkleTrieLoader implements StorageSubscriber {
       final BonsaiWorldStateKeyValueStorage worldStateKeyValueStorage,
       final Hash worldStateRootHash,
       final Address account) {
+    // the walk ends at this account's leaf, which a leafless trie builds from the hint
+    ProtoLeaves.hint(account.addressHash().getBytes());
     final long storageSubscriberId = worldStateKeyValueStorage.subscribe(this);
     try {
       final StoredMerklePatriciaTrie<Bytes, Bytes> accountTrie =
@@ -134,6 +137,7 @@ public class BonsaiCachedMerkleTrieLoader implements StorageSubscriber {
       final @Nullable Hash storageRoot,
       final StorageSlotKey slotKey) {
     final Hash accountHash = account.addressHash();
+    ProtoLeaves.hint(accountHash.getBytes(), slotKey.getSlotHash().getBytes());
     final long storageSubscriberId = worldStateKeyValueStorage.subscribe(this);
     try {
       if (storageRoot != null) {

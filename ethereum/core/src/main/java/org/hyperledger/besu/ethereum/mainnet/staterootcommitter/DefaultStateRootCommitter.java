@@ -24,6 +24,8 @@ import org.hyperledger.besu.ethereum.trie.MerkleTrie;
 import org.hyperledger.besu.ethereum.trie.MerkleTrieException;
 import org.hyperledger.besu.ethereum.trie.RangeManager;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.account.BonsaiAccount;
+import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoConfig;
+import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoLeaves;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.storage.trienode.TrieNodeKey;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.worldview.BonsaiWorldState;
 import org.hyperledger.besu.ethereum.trie.pathbased.bonsai.worldview.accumulator.BonsaiValue;
@@ -119,6 +121,7 @@ public class DefaultStateRootCommitter implements StateRootCommitter {
         collectCodeWrites();
       }
 
+      hintLeaves();
       final MerkleTrie<Bytes, Bytes> accountTrie = bonsai.createAccountStateTrie();
 
       // Step 1: launch storage trie updates concurrently for every account whose storage changed.
@@ -180,6 +183,26 @@ public class DefaultStateRootCommitter implements StateRootCommitter {
           (location, hash, value) -> u -> u.putTrieNode(location, hash, value));
       writeSink.addAll(writes);
       return Hash.wrap(accountTrie.getRootHash());
+    }
+
+    // the leaves a leafless trie loads for these keys are built by point reads, not seeks
+    private void hintLeaves() {
+      if (!ProtoConfig.LEAFLESS) {
+        return;
+      }
+      worldStateUpdater
+          .getAccountsToUpdate()
+          .keySet()
+          .forEach(address -> ProtoLeaves.hint(address.addressHash().getBytes()));
+      worldStateUpdater
+          .getStorageToUpdate()
+          .forEach(
+              (address, slots) -> {
+                final Bytes accountHash = address.addressHash().getBytes();
+                slots
+                    .keySet()
+                    .forEach(slot -> ProtoLeaves.hint(accountHash, slot.getSlotHash().getBytes()));
+              });
     }
 
     private Optional<Bytes> resolveUpdatedAccount(

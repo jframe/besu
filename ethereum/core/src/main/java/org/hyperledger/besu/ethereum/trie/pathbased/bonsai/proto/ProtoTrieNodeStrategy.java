@@ -74,12 +74,14 @@ public class ProtoTrieNodeStrategy implements TrieNodeStrategy {
     block = blockHeader.getNumber();
     if (block % 1000 == 0) {
       LOG.info(
-          "proto trie block={} leavesSkipped={} staleRemoved={} leavesRebuilt={} rebuildMisses={}",
+          "proto trie block={} leavesSkipped={} staleRemoved={} leavesRebuilt={} rebuildMisses={}"
+              + " leavesFromHint={}",
           block,
           leavesSkipped.sum(),
           staleRemoved.sum(),
           ProtoLeaves.REBUILT.sum(),
-          ProtoLeaves.REBUILD_MISSES.sum());
+          ProtoLeaves.REBUILD_MISSES.sum(),
+          ProtoLeaves.FROM_HINT.sum());
     }
   }
 
@@ -92,7 +94,9 @@ public class ProtoTrieNodeStrategy implements TrieNodeStrategy {
         || stored.filter(n -> Hash.hash(n).getBytes().equals(nodeHash)).isPresent()) {
       return stored;
     }
-    return ProtoLeaves.rebuild(storage, key, nodeHash).or(() -> stored);
+    return ProtoLeaves.fromHint(storage, key, nodeHash)
+        .or(() -> ProtoLeaves.rebuild(storage, key, nodeHash))
+        .or(() -> stored);
   }
 
   @Override
@@ -139,6 +143,7 @@ public class ProtoTrieNodeStrategy implements TrieNodeStrategy {
     if (transaction == blockTransaction) {
       blockTransaction = null;
       loaded.clear();
+      ProtoLeaves.clearHints();
     }
   }
 }
