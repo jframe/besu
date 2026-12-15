@@ -31,6 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -45,11 +46,14 @@ import org.slf4j.LoggerFactory;
  * nodeKey ‖ 0x10 ‖ blockInEpoch(4)}, plus the block hash tag on live rows, whose epoch has the top
  * bit set so they sort after every sealed row. Once an epoch is final it is copied, canonical rows
  * only and without the tag, into the sealed range as one sorted file that lands at the bottom
- * level, and its live rows are deleted.
+ * level, and its live rows are deleted. With {@code besu.proto.epochBytes} an epoch also ends once
+ * that many history bytes were written in it, so the live range stays small as blocks get heavier;
+ * the epochs' first blocks are then stored.
  */
 public final class ProtoEpochs {
   private static final Logger LOG = LoggerFactory.getLogger(ProtoEpochs.class);
   public static final long BLOCKS = ProtoConfig.SEALED_EPOCH_BLOCKS;
+  private static final long EPOCH_BYTES = Long.getLong("besu.proto.epochBytes", 0L);
   private static final int LIVE = 0x8000;
   // Bonsai's layer limit, the deepest roll back we do
   private static final long SEAL_DISTANCE = 512;
@@ -57,6 +61,8 @@ public final class ProtoEpochs {
       Bytes.wrap("proto-sealed-through".getBytes(UTF_8)).toArrayUnsafe();
   private static final byte[] EPOCH_BLOCKS =
       Bytes.wrap("proto-epoch-blocks".getBytes(UTF_8)).toArrayUnsafe();
+  private static final byte[] EPOCH_STARTS =
+      Bytes.wrap("proto-epoch-starts".getBytes(UTF_8)).toArrayUnsafe();
   private static final byte[] COVERAGE_LOW =
       Bytes.wrap("proto-coverage-low".getBytes(UTF_8)).toArrayUnsafe();
 
@@ -83,6 +89,52 @@ public final class ProtoEpochs {
   private static final IdentityHashMap<SnappedKeyValueStorage, Long> SNAPSHOTS =
       new IdentityHashMap<>();
   private static long markerMoves;
+  // byte-sized epochs only: their first blocks, and the bytes written since the newest one opened
+  private static volatile Bounds bounds = new Bounds(new long[] {0});
+  private static final AtomicLong OPEN_BYTES = new AtomicLong();
+
+  /** The first block of each epoch so far, ascending; the last epoch is still open. */
+  record Bounds(long[] starts) {
+    int epoch(final long block) {
+      final int at = Arrays.binarySearch(starts, block);
+      return at >= 0 ? at : -at - 2;
+    }
+
+    long start(final int e) {
+      return starts[e];
+    }
+
+    /** The epoch's last block, or -1 while it is still open. */
+    long end(final int e) {
+      return e + 1 < starts.length ? starts[e + 1] - 1 : -1;
+    }
+
+    long newest() {
+      return starts[starts.length - 1];
+    }
+
+    Bounds open(final long block) {
+      final long[] next = Arrays.copyOf(starts, starts.length + 1);
+      next[starts.length] = block;
+      return new Bounds(next);
+    }
+
+    byte[] encode() {
+      final byte[] out = new byte[starts.length * 8];
+      for (int i = 0; i < starts.length; i++) {
+        System.arraycopy(Bytes.ofUnsignedLong(starts[i]).toArrayUnsafe(), 0, out, i * 8, 8);
+      }
+      return out;
+    }
+
+    static Bounds decode(final byte[] in) {
+      final long[] starts = new long[in.length / 8];
+      for (int i = 0; i < starts.length; i++) {
+        starts[i] = Bytes.wrap(in, i * 8, 8).toLong();
+      }
+      return new Bounds(starts);
+    }
+  }
 
   private ProtoEpochs() {}
 
@@ -113,6 +165,20 @@ public final class ProtoEpochs {
       throw new IllegalStateException(
           "proto history uses epochs of " + stored.get() + " blocks, not " + BLOCKS);
     }
+    final Optional<byte[]> starts = db.get(PROTO_ACCOUNT_HISTORY, EPOCH_STARTS);
+    if (EPOCH_BYTES > 0) {
+      if (starts.isPresent()) {
+        bounds = Bounds.decode(starts.get());
+      } else if (stored.isPresent()) {
+        throw new IllegalStateException(
+            "proto history uses epochs of fixed length, resync to size them by bytes");
+      } else {
+        putBytes(db, EPOCH_STARTS, bounds.encode());
+      }
+    } else if (starts.isPresent()) {
+      throw new IllegalStateException(
+          "proto history uses epochs sized by bytes, set besu.proto.epochBytes");
+    }
     long through =
         db.get(PROTO_ACCOUNT_HISTORY, SEALED_THROUGH).map(v -> Bytes.wrap(v).toLong()).orElse(-1L);
     // a crash after the ingest, before the marker moved: the sealed rows are already in
@@ -130,7 +196,11 @@ public final class ProtoEpochs {
     storage = db;
     canonical = isCanonical;
     finalized = finalizedBlock;
-    LOG.info("proto sealed epochs of {} blocks, sealed through epoch {}", BLOCKS, through);
+    LOG.info(
+        "proto sealed epochs of at most {} blocks and {} bytes, sealed through epoch {}",
+        BLOCKS,
+        EPOCH_BYTES > 0 ? EPOCH_BYTES : "any",
+        through);
   }
 
   // nodes already written in the newest epoch, so their first row there can be stored whole
@@ -162,11 +232,54 @@ public final class ProtoEpochs {
   }
 
   public static int epoch(final long block) {
-    final long e = block / BLOCKS;
+    final long e = EPOCH_BYTES > 0 ? bounds.epoch(block) : block / BLOCKS;
     if (e >= LIVE - 1) {
       throw new IllegalStateException("block " + block + " is past the last epoch");
     }
     return (int) e;
+  }
+
+  static long start(final int e) {
+    return EPOCH_BYTES > 0 ? bounds.start(e) : e * BLOCKS;
+  }
+
+  /** The epoch's last block, or -1 while it may still grow. */
+  static long end(final int e) {
+    return EPOCH_BYTES > 0 ? bounds.end(e) : (e + 1) * BLOCKS - 1;
+  }
+
+  /**
+   * Before a block's history is queued, in block order: opens a new epoch at the block once the
+   * newest one has its bytes or its blocks. Stored first, so no row lands in an epoch a restart
+   * wouldn't know.
+   */
+  public static synchronized void beforeSubmit(
+      final SegmentedKeyValueStorage db, final long block) {
+    if (EPOCH_BYTES <= 0) {
+      return;
+    }
+    final Bounds b = bounds;
+    final long newest = b.newest();
+    if (block <= newest
+        || (OPEN_BYTES.get() < EPOCH_BYTES && block - newest < BLOCKS)
+        || b.starts().length >= LIVE - 1) {
+      return;
+    }
+    final Bounds next = b.open(block);
+    putBytes(db, EPOCH_STARTS, next.encode());
+    bounds = next;
+    LOG.info(
+        "proto epoch {} opens at block {}, the last one took {} bytes",
+        next.starts().length - 1,
+        block,
+        OPEN_BYTES.getAndSet(0));
+  }
+
+  /** History bytes written, counted toward the newest epoch; a restart starts the count again. */
+  public static void wrote(final long bytes) {
+    if (EPOCH_BYTES > 0) {
+      OPEN_BYTES.addAndGet(bytes);
+    }
   }
 
   private static byte[] epochKey(final int e) {
@@ -201,8 +314,7 @@ public final class ProtoEpochs {
 
   public static Bytes liveKey(final Bytes nodeKey, final long block, final Bytes tag) {
     final int e = epoch(block);
-    return Bytes.concatenate(
-        prefix(e, true, nodeKey), Bytes.ofUnsignedInt(block - e * BLOCKS), tag);
+    return Bytes.concatenate(prefix(e, true, nodeKey), Bytes.ofUnsignedInt(block - start(e)), tag);
   }
 
   public static long sealedThrough(final SegmentedKeyValueStorage db) {
@@ -230,7 +342,7 @@ public final class ProtoEpochs {
       final boolean live = e > through;
       final Bytes prefix = prefix(e, live, nodeKey);
       final int keySize = prefix.size() + (live ? 8 : 4);
-      final long base = e * BLOCKS;
+      final long base = start(e);
       final long from = e == first ? after + 1 - base : 0;
       final byte[] start = Bytes.concatenate(prefix, Bytes.ofUnsignedInt(from)).toArrayUnsafe();
       final byte[] end = Bytes.concatenate(prefix, Bytes.repeat((byte) 0xff, 9)).toArrayUnsafe();
@@ -294,20 +406,21 @@ public final class ProtoEpochs {
   }
 
   private static boolean ready(final long head) {
-    final long next = sealedThrough + 1;
-    final long end = (next + 1) * BLOCKS - 1;
-    if (head < end + SEAL_DISTANCE) {
+    final int next = (int) (sealedThrough + 1);
+    final long end = end(next);
+    if (end < 0 || head < end + SEAL_DISTANCE) {
       return false;
     }
     final OptionalLong fin = finalized.get();
     if (fin.isPresent() && fin.getAsLong() < end) {
       return false;
     }
-    return !ProtoHistory.anyQueued(next * BLOCKS, end);
+    return !ProtoHistory.anyQueued(start(next), end);
   }
 
   private static void seal(final SegmentedKeyValueStorage db, final int e) {
     final long started = System.nanoTime();
+    final long base = start(e);
     final byte[] from = epochKey(LIVE | e);
     final byte[] to = epochKey(LIVE | (e + 1));
     final long[] kept = new long[2];
@@ -321,7 +434,7 @@ public final class ProtoEpochs {
           (k, v) -> {
             final int at = k.length - 8;
             final long block =
-                e * BLOCKS
+                base
                     + (((k[at] & 0xffL) << 24)
                         | ((k[at + 1] & 0xffL) << 16)
                         | ((k[at + 2] & 0xffL) << 8)
@@ -359,8 +472,8 @@ public final class ProtoEpochs {
         "proto sealed epoch {} (blocks {} to {}): rows kept={} dropped={} bytes={} ingest {} ms,"
             + " total {} ms",
         e,
-        e * BLOCKS,
-        (e + 1) * BLOCKS - 1,
+        base,
+        end(e),
         kept[0],
         dropped[0],
         kept[1],
@@ -392,6 +505,13 @@ public final class ProtoEpochs {
           return false;
         });
     return found[0];
+  }
+
+  private static void putBytes(
+      final SegmentedKeyValueStorage db, final byte[] key, final byte[] value) {
+    final SegmentedKeyValueStorageTransaction tx = db.startBatchTransaction();
+    tx.put(PROTO_ACCOUNT_HISTORY, key, value);
+    tx.commit();
   }
 
   private static void putLong(

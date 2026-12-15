@@ -220,6 +220,9 @@ public final class ProtoHistory {
       final BlockHeader header,
       final TrieLog trieLog,
       final ProtoNodeCapture capture) {
+    if (ProtoEpochs.on()) {
+      ProtoEpochs.beforeSubmit(db, header.getNumber());
+    }
     if (WRITERS == null) {
       synchronized (QUEUED) {
         checkCoverage(db, header.getNumber());
@@ -446,6 +449,7 @@ public final class ProtoHistory {
               ? ProtoEpochs.liveKey(key, header.getNumber(), suffix.slice(8, TAG_BYTES))
               : Bytes.concatenate(key, NODE_SEPARATOR, suffix);
       NODE_BYTES.add(historyKey.size() + value.size());
+      ProtoEpochs.wrote(historyKey.size() + value.size());
       tx.put(PROTO_NODE_HISTORY, historyKey.toArrayUnsafe(), value.toArrayUnsafe());
     }
   }

@@ -77,6 +77,21 @@ class ProtoEpochsTest {
   }
 
   @Test
+  void boundsMapBlocksToTheEpochThatHoldsThem() {
+    final ProtoEpochs.Bounds b = new ProtoEpochs.Bounds(new long[] {0}).open(100).open(250);
+    assertThat(b.epoch(0)).isZero();
+    assertThat(b.epoch(99)).isZero();
+    assertThat(b.epoch(100)).isEqualTo(1);
+    assertThat(b.epoch(249)).isEqualTo(1);
+    assertThat(b.epoch(250)).isEqualTo(2);
+    assertThat(b.epoch(1_000_000)).isEqualTo(2);
+    assertThat(b.end(0)).isEqualTo(99);
+    assertThat(b.end(1)).isEqualTo(249);
+    assertThat(b.end(2)).isEqualTo(-1);
+    assertThat(ProtoEpochs.Bounds.decode(b.encode()).starts()).containsExactly(0, 100, 250);
+  }
+
+  @Test
   void sealKeepsCanonicalRowsAndReadsWalkBothRanges() throws InterruptedException {
     assumeTrue(ProtoEpochs.on() && ProtoConfig.NODE_HISTORY_ON);
     ProtoEpochs.install(db, (block, tag) -> tag.equals(TAG), OptionalLong::empty);
