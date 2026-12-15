@@ -101,6 +101,20 @@ class ProtoEpochsTest {
   }
 
   @Test
+  void firstRowOfANodeInEachEpochIsStoredWhole() {
+    assumeTrue(ProtoEpochs.on());
+    final Bytes a = Bytes.of(1, 2);
+    final Bytes b = Bytes.of(1, 3);
+    assertThat(ProtoEpochs.firstInEpoch(a, 100)).isTrue();
+    assertThat(ProtoEpochs.firstInEpoch(a, 101)).isFalse();
+    assertThat(ProtoEpochs.firstInEpoch(b, 102)).isTrue();
+    // the next epoch starts afresh, and a late write to the old one is stored whole
+    assertThat(ProtoEpochs.firstInEpoch(a, 110)).isTrue();
+    assertThat(ProtoEpochs.firstInEpoch(a, 105)).isTrue();
+    assertThat(ProtoEpochs.firstInEpoch(a, 111)).isFalse();
+  }
+
+  @Test
   void restartFinishesASealACrashInterrupted() {
     assumeTrue(ProtoEpochs.on() && ProtoConfig.NODE_HISTORY_ON);
     ProtoEpochs.install(db, (block, tag) -> true, OptionalLong::empty);

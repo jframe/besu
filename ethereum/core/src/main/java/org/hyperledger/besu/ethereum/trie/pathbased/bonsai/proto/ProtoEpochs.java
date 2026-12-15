@@ -31,8 +31,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
+import com.google.common.hash.BloomFilter;
+import com.google.common.hash.Funnels;
 import org.apache.tuweni.bytes.Bytes;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -128,6 +131,34 @@ public final class ProtoEpochs {
     canonical = isCanonical;
     finalized = finalizedBlock;
     LOG.info("proto sealed epochs of {} blocks, sealed through epoch {}", BLOCKS, through);
+  }
+
+  // nodes already written in the newest epoch, so their first row there can be stored whole
+  private static final long FIRST_NODES = Long.getLong("besu.proto.epochFirstNodes", 64_000_000L);
+
+  private record Written(int epoch, BloomFilter<byte[]> nodes) {}
+
+  private static final AtomicReference<Written> WRITTEN =
+      new AtomicReference<>(new Written(-1, null));
+
+  /**
+   * Whether this is the node's first row in the block's epoch, so it should be stored whole: a read
+   * walking forward then stops by the next epoch the node changed in. A wrong "no" from the bloom
+   * only stores a diff, so reads stay correct.
+   */
+  public static boolean firstInEpoch(final Bytes nodeKey, final long block) {
+    final int e = epoch(block);
+    Written w = WRITTEN.get();
+    if (w.epoch() < e) {
+      final Written next =
+          new Written(e, BloomFilter.create(Funnels.byteArrayFunnel(), FIRST_NODES, 0.01));
+      w = WRITTEN.compareAndSet(w, next) ? next : WRITTEN.get();
+    }
+    // a late write to an older epoch: storing it whole is always correct
+    if (w.epoch() != e) {
+      return true;
+    }
+    return w.nodes().put(nodeKey.toArrayUnsafe());
   }
 
   public static int epoch(final long block) {

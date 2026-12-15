@@ -427,7 +427,10 @@ public final class ProtoHistory {
           DROPPED_COUNT.increment();
         }
         Bytes patch = null;
-        if (ProtoConfig.NODE_HISTORY_DIFF && !noNode && !isFullAnchor(key, header.getNumber())) {
+        if (ProtoConfig.NODE_HISTORY_DIFF
+            && !noNode
+            && !(ProtoEpochs.on() && ProtoEpochs.firstInEpoch(key, header.getNumber()))
+            && !isFullAnchor(key, header.getNumber())) {
           patch = BinaryDiffCodec.encode(node, prior);
         }
         if (patch != null && patch.size() < prior.size()) {
