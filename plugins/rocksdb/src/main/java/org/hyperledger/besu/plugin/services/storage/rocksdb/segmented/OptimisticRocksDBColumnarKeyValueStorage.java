@@ -35,6 +35,8 @@ import org.rocksdb.WriteOptions;
 public class OptimisticRocksDBColumnarKeyValueStorage extends RocksDBColumnarKeyValueStorage
     implements SnappableKeyValueStorage {
   private final OptimisticTransactionDB db;
+  // an optimistic transaction database refuses range deletes, its base database takes them
+  private final RocksDB baseDB;
 
   /**
    * Instantiates a new Rocks db columnar key value optimistic storage.
@@ -59,6 +61,7 @@ public class OptimisticRocksDBColumnarKeyValueStorage extends RocksDBColumnarKey
       db =
           RocksDBOpener.openOptimisticTransactionDBWithWarning(
               options, configuration.getDatabaseDir().toString(), columnDescriptors, columnHandles);
+      baseDB = db.getBaseDB();
       initMetrics();
       initColumnHandles();
 
@@ -70,6 +73,11 @@ public class OptimisticRocksDBColumnarKeyValueStorage extends RocksDBColumnarKey
   @Override
   RocksDB getDB() {
     return db;
+  }
+
+  @Override
+  RocksDB rangeDeleteDB() {
+    return baseDB;
   }
 
   /**

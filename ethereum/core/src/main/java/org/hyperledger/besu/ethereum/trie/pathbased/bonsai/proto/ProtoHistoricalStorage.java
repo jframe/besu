@@ -48,8 +48,11 @@ import org.apache.tuweni.bytes.Bytes32;
 
 /** Read-only state at one past block, served from the prototype's history tables. */
 public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
-  private final SegmentedKeyValueStorage db;
+  private final SnappedKeyValueStorage db;
   private final long block;
+  private final long chainHead;
+  // the newest sealed epoch this snapshot routes to the sealed range
+  private final long sealedThrough;
   private final ProtoHistory.Canonical canonical;
 
   /**
@@ -60,6 +63,7 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
       final BonsaiWorldStateKeyValueStorage head,
       final SnappedKeyValueStorage snapshot,
       final long block,
+      final long chainHead,
       final ProtoHistory.Canonical canonical) {
     super(
         head.getFlatDbStrategyProvider(),
@@ -70,6 +74,8 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
         head.getTrieNodeStrategy());
     this.db = snapshot;
     this.block = block;
+    this.chainHead = chainHead;
+    this.sealedThrough = ProtoEpochs.on() ? ProtoEpochs.sealedThrough(snapshot) : -1;
     this.canonical = canonical;
   }
 
@@ -120,6 +126,9 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
   }
 
   private Optional<Bytes> nodeAt(final Bytes key, final long at) {
+    if (ProtoEpochs.on()) {
+      return nodeAtEpochs(key, at);
+    }
     final Bytes prefix = Bytes.concatenate(key, ProtoHistory.NODE_SEPARATOR);
     final Optional<SegmentedKeyValueStorage.NearestKeyValue> entry =
         ProtoHistory.canonicalAfter(db, PROTO_NODE_HISTORY, prefix, at, canonical);
@@ -137,22 +146,67 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
     };
   }
 
+  // the first canonical version after the block, as nodeAt, over the epochs
+  private Optional<Bytes> nodeAtEpochs(final Bytes key, final long at) {
+    final long[] found = {-1};
+    final byte[][] value = new byte[1][];
+    ProtoEpochs.walk(
+        db,
+        key,
+        at,
+        sealedThrough,
+        chainHead,
+        (b, tag, v) -> {
+          if (tag != null && !canonical.isCanonical(b, tag)) {
+            return true;
+          }
+          found[0] = b;
+          value[0] = v;
+          return false;
+        });
+    if (value[0] == null) {
+      return db.get(TRIE_BRANCH_STORAGE, key.toArrayUnsafe()).map(Bytes::wrap);
+    }
+    final Bytes body = Bytes.wrap(value[0], 1, value[0].length - 1);
+    return switch (value[0][0]) {
+      case 0 -> Optional.of(body);
+      case 1 -> nodeAtEpochs(key, found[0]).map(newer -> BinaryDiffCodec.apply(newer, body));
+      default -> Optional.empty();
+    };
+  }
+
   // The key's versions after the block, read in one bounded pass with no canonical checks: a hash
   // mismatch sends the caller to check the versions it walked.
   private Optional<Bytes> nodeAtFast(
       final Bytes key,
-      final Optional<Bytes> head,
+      final Optional<Bytes> headNode,
       final List<Bytes> walked,
       final Bytes[] leafPath) {
+    final Deque<Bytes> patches = new ArrayDeque<>();
+    final Bytes[] newest = new Bytes[1];
+    final boolean[] absent = new boolean[1];
+    if (ProtoEpochs.on()) {
+      ProtoEpochs.walk(
+          db,
+          key,
+          block,
+          sealedThrough,
+          chainHead,
+          (b, tag, v) -> {
+            // sealed rows are canonical, so only live ones are checked on a miss
+            if (tag != null) {
+              walked.add(Bytes.concatenate(Bytes.ofUnsignedLong(b), tag));
+            }
+            return visitVersion(v, newest, patches, absent, leafPath);
+          });
+      return applyPatches(newest, patches, absent, leafPath, headNode);
+    }
     final Bytes prefix = Bytes.concatenate(key, ProtoHistory.NODE_SEPARATOR);
     final int keySize = prefix.size() + ProtoHistory.SUFFIX_BYTES;
     final byte[] from = Bytes.concatenate(prefix, Bytes.ofUnsignedLong(block + 1)).toArrayUnsafe();
     final byte[] to =
         Bytes.concatenate(prefix, Bytes.repeat((byte) 0xff, ProtoHistory.SUFFIX_BYTES + 1))
             .toArrayUnsafe();
-    final Deque<Bytes> patches = new ArrayDeque<>();
-    final Bytes[] newest = new Bytes[1];
-    final boolean[] absent = new boolean[1];
     db.visitFrom(
         PROTO_NODE_HISTORY,
         from,
@@ -162,19 +216,38 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
           if (k.length != keySize) {
             return false;
           }
-          walked.add(Bytes.wrap(k));
-          switch (v[0]) {
-            case 0 -> newest[0] = Bytes.wrap(v, 1, v.length - 1);
-            case 1 -> patches.push(Bytes.wrap(v, 1, v.length - 1));
-            case ProtoHistory.LEAF_KEY -> leafPath[0] = Bytes.wrap(v, 1, v.length - 1);
-            default -> absent[0] = true;
-          }
-          return v[0] == 1;
+          walked.add(Bytes.wrap(k, prefix.size(), ProtoHistory.SUFFIX_BYTES));
+          return visitVersion(v, newest, patches, absent, leafPath);
         });
+    return applyPatches(newest, patches, absent, leafPath, headNode);
+  }
+
+  // takes one version; true while only diffs were seen, so the walk goes on to an older base
+  private static boolean visitVersion(
+      final byte[] v,
+      final Bytes[] newest,
+      final Deque<Bytes> patches,
+      final boolean[] absent,
+      final Bytes[] leafPath) {
+    switch (v[0]) {
+      case 0 -> newest[0] = Bytes.wrap(v, 1, v.length - 1);
+      case 1 -> patches.push(Bytes.wrap(v, 1, v.length - 1));
+      case ProtoHistory.LEAF_KEY -> leafPath[0] = Bytes.wrap(v, 1, v.length - 1);
+      default -> absent[0] = true;
+    }
+    return v[0] == 1;
+  }
+
+  private static Optional<Bytes> applyPatches(
+      final Bytes[] newest,
+      final Deque<Bytes> patches,
+      final boolean[] absent,
+      final Bytes[] leafPath,
+      final Optional<Bytes> headNode) {
     if (absent[0] || leafPath[0] != null) {
       return Optional.empty();
     }
-    Optional<Bytes> node = newest[0] != null ? Optional.of(newest[0]) : head;
+    Optional<Bytes> node = newest[0] != null ? Optional.of(newest[0]) : headNode;
     try {
       while (!patches.isEmpty() && node.isPresent()) {
         final Bytes patch = patches.pop();
@@ -187,10 +260,10 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
     return node;
   }
 
-  private boolean allCanonical(final List<Bytes> walked, final int prefixSize) {
+  // each walked version is block(8) ‖ tag(4)
+  private boolean allCanonical(final List<Bytes> walked) {
     for (final Bytes k : walked) {
-      if (!canonical.isCanonical(
-          ProtoHistory.blockOf(k, prefixSize), k.slice(prefixSize + 8, ProtoHistory.TAG_BYTES))) {
+      if (!canonical.isCanonical(k.slice(0, 8).toLong(), k.slice(8, ProtoHistory.TAG_BYTES))) {
         return false;
       }
     }
@@ -216,7 +289,7 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
       node = leafFromKey(key, leafPath[0], nodeHash);
     }
     // a miss over canonical versions only is a leaf; otherwise a reorg left versions to skip
-    if (node.isEmpty() && !allCanonical(walked, key.size() + ProtoHistory.NODE_SEPARATOR.size())) {
+    if (node.isEmpty() && !allCanonical(walked)) {
       node = nodeAt(key, block).filter(n -> Hash.hash(n).getBytes().equals(nodeHash));
     }
     if (node.isPresent() || !ProtoConfig.LEAFLESS || TrieNodeKey.location(key).isEmpty()) {
@@ -359,6 +432,9 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
   @Override
   public synchronized void close() {
     // the trie log storage is the head's; only the snapshot is ours
+    if (ProtoEpochs.on()) {
+      ProtoEpochs.closed(db);
+    }
     try {
       db.close();
     } catch (final java.io.IOException e) {

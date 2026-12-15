@@ -84,6 +84,7 @@ import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
 import org.rocksdb.RocksIterator;
 import org.rocksdb.Slice;
+import org.rocksdb.SstPartitionerFixedPrefixFactory;
 import org.rocksdb.Statistics;
 import org.rocksdb.Status;
 import org.rocksdb.TransactionDBOptions;
@@ -298,6 +299,13 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
             .setBlobCompressionType(CompressionType.LZ4_COMPRESSION)
             .setTableFormatConfig(basedTableConfig)
             .setLevelCompactionDynamicLevelBytes(dynamicLevelBytes);
+    if (sealedEpochs(segment)) {
+      // keys start with a 2 byte epoch and a 4 byte hash of the node key: the bloom covers that
+      // prefix, and no file holds rows of two epochs, so a sealed epoch's live rows drop whole
+      cfOptions
+          .useFixedLengthPrefixExtractor(6)
+          .setSstPartitionerFactory(new SstPartitionerFixedPrefixFactory(2));
+    }
     if (Boolean.getBoolean("besu.proto.zstdHistory") && segment.getName().startsWith("PROTO_")) {
       // prototype history tables: zstd beat whole nodes and LZ4 diffs in the offline re-encode
       cfOptions.setCompressionType(CompressionType.ZSTD_COMPRESSION);
@@ -354,6 +362,12 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
     }
   }
 
+  // node history in sealed epochs, a prototype switch read before the database opens
+  private static boolean sealedEpochs(final SegmentIdentifier segment) {
+    return Long.getLong("besu.proto.sealedEpochs", 0L) > 0
+        && "PROTO_NODE_HISTORY".equals(segment.getName());
+  }
+
   /***
    * Create a Block Base Table configuration for each segment, depending on the configuration in place
    * and the segment itself
@@ -372,14 +386,18 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
     blockCaches.add(cache);
     // history is read by seeks, which can't use whole key blooms, and its blooms took 8 GiB on
     // mainnet
+    final boolean prefixBloom = sealedEpochs(segment);
     final boolean noBloom =
-        Boolean.getBoolean("besu.proto.historyNoBloom")
+        !prefixBloom
+            && Boolean.getBoolean("besu.proto.historyNoBloom")
             && segment.getName().startsWith("PROTO_")
             && segment.getName().endsWith("_HISTORY");
     return new BlockBasedTableConfig()
         .setFormatVersion(ROCKSDB_FORMAT_VERSION)
         .setBlockCache(cache)
         .setFilterPolicy(noBloom ? null : new BloomFilter(10, false))
+        // a history read is a seek within a prefix, never a point read of a whole key
+        .setWholeKeyFiltering(!prefixBloom)
         .setCacheIndexAndFilterBlocks(segment.isCacheIndexAndFilterBlocks())
         .setBlockSize(ROCKSDB_BLOCK_SIZE);
   }
@@ -743,7 +761,9 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
       final BiPredicate<byte[], byte[]> visitor) {
     // the bound keeps RocksDB from loading blocks past it; stepping only on demand reads no further
     try (final Slice upper = new Slice(endKey);
-        final ReadOptions options = new ReadOptions().setIterateUpperBound(upper);
+        // the prefix bloom when the bound stays in one prefix, total order when it crosses prefixes
+        final ReadOptions options =
+            new ReadOptions().setIterateUpperBound(upper).setAutoPrefixMode(true);
         final RocksIterator it =
             getDB().newIterator(safeColumnHandle(segmentIdentifier), options)) {
       for (it.seek(startKey); it.isValid(); it.next()) {
@@ -751,6 +771,27 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
           return;
         }
       }
+    }
+  }
+
+  @Override
+  public void deleteRange(final SegmentIdentifier segment, final byte[] from, final byte[] to) {
+    throwIfClosed();
+    try {
+      rangeDeleteDB().deleteRange(safeColumnHandle(segment), from, to);
+    } catch (final RocksDBException e) {
+      throw new StorageException(e);
+    }
+  }
+
+  @Override
+  public void deleteFilesInRange(
+      final SegmentIdentifier segment, final byte[] from, final byte[] to) {
+    throwIfClosed();
+    try {
+      getDB().deleteFilesInRanges(safeColumnHandle(segment), List.of(from, to), false);
+    } catch (final RocksDBException e) {
+      throw new StorageException(e);
     }
   }
 
@@ -898,6 +939,11 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
   }
 
   abstract RocksDB getDB();
+
+  // the database that takes range deletes
+  RocksDB rangeDeleteDB() {
+    return getDB();
+  }
 
   record SegmentRecord(String name, byte[] id) {
     public String forDisplay() {

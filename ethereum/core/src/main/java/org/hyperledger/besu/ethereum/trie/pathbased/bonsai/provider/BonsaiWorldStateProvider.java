@@ -83,6 +83,15 @@ public class BonsaiWorldStateProvider extends PathBasedWorldStateProvider {
     this.amsterdamMilestone = amsterdamMilestone;
     this.protoCodeCache = codeCache;
     this.evmConfiguration = evmConfiguration;
+    org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoEpochs.install(
+        worldStateKeyValueStorage.getComposedWorldStateStorage(),
+        this::isCanonical,
+        () ->
+            blockchain
+                .getFinalized()
+                .flatMap(blockchain::getBlockHeader)
+                .map(h -> java.util.OptionalLong.of(h.getNumber()))
+                .orElse(java.util.OptionalLong.empty()));
     provideWorldStateCacheManager(
         new BonsaiWorldStateCacheManager(
             this, worldStateKeyValueStorage, evmConfiguration, worldStateConfig, codeCache));
@@ -346,7 +355,7 @@ public class BonsaiWorldStateProvider extends PathBasedWorldStateProvider {
       }
       final var storage =
           new org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto.ProtoHistoricalStorage(
-              worldStateKeyValueStorage, snapshot.get(), block, this::isCanonical);
+              worldStateKeyValueStorage, snapshot.get(), block, headNumber, this::isCanonical);
       if (storage.getWorldStateBlockHash().filter(headHash::equals).isEmpty()) {
         // the head moved after it was read: look again
         storage.close();

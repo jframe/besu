@@ -218,6 +218,44 @@ public interface SegmentedKeyValueStorage extends Closeable {
   }
 
   /**
+   * Deletes every entry from {@code from}, before {@code to}. Snapshots taken earlier still see
+   * them.
+   *
+   * @param segment the segment to delete from
+   * @param from the first key deleted
+   * @param to the exclusive upper bound
+   * @throws StorageException problem encountered when deleting
+   */
+  default void deleteRange(final SegmentIdentifier segment, final byte[] from, final byte[] to)
+      throws StorageException {
+    final SegmentedKeyValueStorageTransaction transaction = startBatchTransaction();
+    visitFrom(
+        segment,
+        from,
+        to,
+        (k, v) -> {
+          transaction.remove(segment, k);
+          return true;
+        });
+    transaction.commit();
+  }
+
+  /**
+   * Frees the files that hold only entries from {@code from}, before {@code to}, without
+   * compacting. Snapshots taken earlier may no longer see those entries, so callers delete the
+   * range first and drop its files once such snapshots are closed. Storage without files does
+   * nothing.
+   *
+   * @param segment the segment to drop files from
+   * @param from the first key of the range
+   * @param to the exclusive upper bound
+   * @throws StorageException problem encountered when dropping the files
+   */
+  default void deleteFilesInRange(
+      final SegmentIdentifier segment, final byte[] from, final byte[] to)
+      throws StorageException {}
+
+  /**
    * Returns a stream of all keys for the segment.
    *
    * @param segmentIdentifier The segment identifier whose keys we want to stream.

@@ -1,0 +1,146 @@
+/*
+ * Copyright contributors to Besu.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+ * an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package org.hyperledger.besu.ethereum.trie.pathbased.bonsai.proto;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.hyperledger.besu.ethereum.storage.keyvalue.KeyValueSegmentIdentifier.PROTO_ACCOUNT_HISTORY;
+import static org.hyperledger.besu.ethereum.storage.keyvalue.KeyValueSegmentIdentifier.PROTO_NODE_HISTORY;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+import org.hyperledger.besu.ethereum.storage.keyvalue.KeyValueSegmentIdentifier;
+import org.hyperledger.besu.metrics.noop.NoOpMetricsSystem;
+import org.hyperledger.besu.plugin.services.storage.SegmentedKeyValueStorage;
+import org.hyperledger.besu.plugin.services.storage.SegmentedKeyValueStorageTransaction;
+import org.hyperledger.besu.plugin.services.storage.rocksdb.RocksDBMetricsFactory;
+import org.hyperledger.besu.plugin.services.storage.rocksdb.configuration.RocksDBConfigurationBuilder;
+import org.hyperledger.besu.plugin.services.storage.rocksdb.segmented.OptimisticRocksDBColumnarKeyValueStorage;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.OptionalLong;
+
+import org.apache.tuweni.bytes.Bytes;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/**
+ * Sealed epochs of node history in one table. The prototype's settings are read once per JVM, so
+ * this only runs when it is the first to load them: run it on its own with {@code --tests
+ * ProtoEpochsTest}.
+ */
+class ProtoEpochsTest {
+
+  static {
+    System.setProperty("besu.proto.nodeHistory", "diff");
+    System.setProperty("besu.proto.sealedEpochs", "10");
+  }
+
+  private static final Bytes NODE = Bytes.of(1, 2, 3);
+  private static final Bytes OTHER = Bytes.of(1, 2);
+  private static final Bytes TAG = Bytes.of(0xaa, 0xaa, 0xaa, 0xaa);
+  private static final Bytes FORK = Bytes.of(0xbb, 0xbb, 0xbb, 0xbb);
+
+  @TempDir Path tempDir;
+  // RocksDB, for its bytewise key order and the prefix options sealed epochs open it with
+  private SegmentedKeyValueStorage db;
+
+  @BeforeEach
+  void open() {
+    db =
+        new OptimisticRocksDBColumnarKeyValueStorage(
+            new RocksDBConfigurationBuilder().databaseDir(tempDir.resolve("database")).build(),
+            List.of(KeyValueSegmentIdentifier.DEFAULT, PROTO_ACCOUNT_HISTORY, PROTO_NODE_HISTORY),
+            List.of(),
+            new NoOpMetricsSystem(),
+            RocksDBMetricsFactory.PUBLIC_ROCKS_DB_METRICS);
+  }
+
+  @AfterEach
+  void close() throws IOException {
+    db.close();
+  }
+
+  @Test
+  void sealKeepsCanonicalRowsAndReadsWalkBothRanges() throws InterruptedException {
+    assumeTrue(ProtoEpochs.on() && ProtoConfig.NODE_HISTORY_ON);
+    ProtoEpochs.install(db, (block, tag) -> tag.equals(TAG), OptionalLong::empty);
+    put(NODE, 3, TAG, 3);
+    put(NODE, 15, TAG, 15);
+    put(NODE, 16, FORK, 99);
+    put(NODE, 27, TAG, 27);
+    put(OTHER, 4, TAG, 4);
+
+    // epoch 1 ends at block 19, so a head 512 blocks on seals epochs 0 and 1 but not 2
+    ProtoEpochs.afterWrite(19 + 512);
+    for (int i = 0; i < 200 && ProtoEpochs.sealedThrough(db) < 1; i++) {
+      Thread.sleep(10);
+    }
+    assertThat(ProtoEpochs.sealedThrough(db)).isEqualTo(1);
+
+    assertThat(walk(NODE, 0, 1)).containsExactly("3 sealed 3", "15 sealed 15", "27 live 27");
+    assertThat(walk(NODE, 15, 1)).containsExactly("27 live 27");
+    assertThat(walk(OTHER, 0, 1)).containsExactly("4 sealed 4");
+    // the sealed epochs' live rows are gone, fork included, and epoch 2's are kept
+    assertThat(walk(NODE, 0, -1)).containsExactly("27 live 27");
+  }
+
+  @Test
+  void restartFinishesASealACrashInterrupted() {
+    assumeTrue(ProtoEpochs.on() && ProtoConfig.NODE_HISTORY_ON);
+    ProtoEpochs.install(db, (block, tag) -> true, OptionalLong::empty);
+    put(NODE, 3, TAG, 3);
+    // the sealed copy of epoch 0 went in, then the node stopped before the marker moved
+    final Bytes live = ProtoEpochs.liveKey(NODE, 3, TAG);
+    final byte[] sealed = live.slice(0, live.size() - 4).toArray();
+    sealed[0] &= 0x7f;
+    final SegmentedKeyValueStorageTransaction tx = db.startTransaction();
+    tx.put(PROTO_NODE_HISTORY, sealed, new byte[] {0, 3});
+    tx.commit();
+
+    ProtoEpochs.install(db, (block, tag) -> true, OptionalLong::empty);
+
+    assertThat(ProtoEpochs.sealedThrough(db)).isZero();
+    assertThat(walk(NODE, 0, 0)).containsExactly("3 sealed 3");
+    assertThat(walk(NODE, 0, -1)).isEmpty();
+  }
+
+  private void put(final Bytes node, final long block, final Bytes tag, final int value) {
+    final SegmentedKeyValueStorageTransaction tx = db.startTransaction();
+    tx.put(
+        PROTO_NODE_HISTORY,
+        ProtoEpochs.liveKey(node, block, tag).toArrayUnsafe(),
+        new byte[] {0, (byte) value});
+    tx.commit();
+  }
+
+  private List<String> walk(final Bytes node, final long after, final long through) {
+    final List<String> rows = new ArrayList<>();
+    ProtoEpochs.walk(
+        db,
+        node,
+        after,
+        through,
+        40,
+        (block, tag, value) -> {
+          rows.add(block + (tag == null ? " sealed " : " live ") + value[1]);
+          return true;
+        });
+    return rows;
+  }
+}

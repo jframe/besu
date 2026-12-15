@@ -48,6 +48,9 @@ public final class ProtoConfig {
   /** Threads writing history off the import thread, or 0 to write it inline. */
   public static final int ASYNC_HISTORY_THREADS = Integer.getInteger("besu.proto.asyncHistory", 0);
 
+  /** Blocks per sealed epoch of node history, or 0 for the unsealed layout. */
+  public static final long SEALED_EPOCH_BLOCKS = Long.getLong("besu.proto.sealedEpochs", 0L);
+
   public static final boolean NODE_HISTORY_ON = !"off".equals(NODE_HISTORY);
   public static final boolean NODE_HISTORY_DIFF = "diff".equals(NODE_HISTORY);
   public static final boolean TRIE_STRATEGY = LEAFLESS || NODE_HISTORY_ON;

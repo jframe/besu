@@ -154,7 +154,8 @@ public class RocksDBColumnarKeyValueSnapshot
             new ReadOptions()
                 .setVerifyChecksums(false)
                 .setSnapshot(snapshot.getSnapshot())
-                .setIterateUpperBound(upper);
+                .setIterateUpperBound(upper)
+                .setAutoPrefixMode(true);
         final RocksIterator it =
             db.newIterator(columnFamilyMapper.apply(segmentIdentifier), options)) {
       for (it.seek(startKey); it.isValid(); it.next()) {

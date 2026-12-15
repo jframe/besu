@@ -152,9 +152,12 @@ public final class ProtoHistory {
     highestWritten = persistedHigh;
     if (low.isEmpty()) {
       // history written before coverage was kept is assumed complete
-      final boolean legacy;
-      try (var entries = db.streamKeys(PROTO_NODE_HISTORY)) {
-        legacy = entries.findAny().isPresent();
+      boolean legacy = false;
+      // sealed epochs refuse to start on history written before them
+      if (!ProtoEpochs.on()) {
+        try (var entries = db.streamKeys(PROTO_NODE_HISTORY)) {
+          legacy = entries.findAny().isPresent();
+        }
       }
       putLong(db, COVERAGE_LOW, legacy ? 0 : number);
       LOG.info("proto history coverage starts at block {}", legacy ? 0 : number);
@@ -196,7 +199,18 @@ public final class ProtoHistory {
       if (!QUEUED.subMap(block, false, head, true).isEmpty()) {
         return Optional.empty();
       }
-      return Optional.of(db.takeSnapshot());
+      final SnappedKeyValueStorage snapshot = db.takeSnapshot();
+      if (ProtoEpochs.on()) {
+        ProtoEpochs.opened(snapshot);
+      }
+      return Optional.of(snapshot);
+    }
+  }
+
+  /** Whether history of a block in {@code [from, to]} is still queued or being written. */
+  public static boolean anyQueued(final long from, final long to) {
+    synchronized (QUEUED) {
+      return !QUEUED.subMap(from, true, to, true).isEmpty();
     }
   }
 
@@ -219,6 +233,7 @@ public final class ProtoHistory {
           coverageAfter(db, header.getNumber(), failed);
         }
       }
+      ProtoEpochs.afterWrite(header.getNumber());
       return;
     }
     final long number = header.getNumber();
@@ -240,6 +255,7 @@ public final class ProtoHistory {
               coverageAfter(db, number, failed);
               QUEUED.notifyAll();
             }
+            ProtoEpochs.afterWrite(number);
           }
         });
   }
@@ -422,7 +438,10 @@ public final class ProtoHistory {
           FULL_COUNT.increment();
         }
       }
-      final Bytes historyKey = Bytes.concatenate(key, NODE_SEPARATOR, suffix);
+      final Bytes historyKey =
+          ProtoEpochs.on()
+              ? ProtoEpochs.liveKey(key, header.getNumber(), suffix.slice(8, TAG_BYTES))
+              : Bytes.concatenate(key, NODE_SEPARATOR, suffix);
       NODE_BYTES.add(historyKey.size() + value.size());
       tx.put(PROTO_NODE_HISTORY, historyKey.toArrayUnsafe(), value.toArrayUnsafe());
     }
