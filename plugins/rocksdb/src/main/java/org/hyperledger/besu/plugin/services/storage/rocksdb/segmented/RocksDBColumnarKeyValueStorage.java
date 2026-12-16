@@ -44,6 +44,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -291,7 +292,7 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
     BlockBasedTableConfig basedTableConfig = createBlockBasedTableConfig(segment, configuration);
 
     final var cfOptions =
-        new ColumnFamilyOptions()
+        baseColumnFamilyOptions(segment)
             .setTtl(0)
             .setCompressionType(CompressionType.LZ4_COMPRESSION)
             // for a bulk load that switches blob files on: RocksJava cannot set it on an open
@@ -363,6 +364,24 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
   }
 
   // node history in sealed epochs, a prototype switch read before the database opens
+  // live node history files left at the bottom are dropped by their seal: rewriting them first, to
+  // clear sequence numbers, is wasted; RocksJava only sets this through an options string
+  private ColumnFamilyOptions baseColumnFamilyOptions(final SegmentIdentifier segment) {
+    final long delay = Long.getLong("besu.proto.bottommostDelay", 3600L);
+    if (!sealedEpochs(segment) || delay <= 0) {
+      return new ColumnFamilyOptions();
+    }
+    final Properties props = new Properties();
+    props.setProperty("bottommost_file_compaction_delay", Long.toString(delay));
+    final ColumnFamilyOptions fromProps =
+        ColumnFamilyOptions.getColumnFamilyOptionsFromProps(props);
+    if (fromProps == null) {
+      LOG.warn("RocksDB did not take bottommost_file_compaction_delay for {}", segment.getName());
+      return new ColumnFamilyOptions();
+    }
+    return fromProps;
+  }
+
   private static boolean sealedEpochs(final SegmentIdentifier segment) {
     return Long.getLong("besu.proto.sealedEpochs", 0L) > 0
         && "PROTO_NODE_HISTORY".equals(segment.getName());
@@ -540,10 +559,25 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
   // adds SST files to the segment, moving them in when they may be
   void ingest(final SegmentIdentifier segment, final List<String> files, final boolean move)
       throws RocksDBException {
+    ingest(segment, files, move, true);
+  }
+
+  /**
+   * Without snapshot consistency, files that overlap nothing keep sequence number 0 and are never
+   * rewritten at the bottom level to clear it; open snapshots may then see their rows.
+   */
+  void ingest(
+      final SegmentIdentifier segment,
+      final List<String> files,
+      final boolean move,
+      final boolean snapshotConsistency)
+      throws RocksDBException {
     // RocksJava does not check its handles, so a closed database would crash the JVM
     throwIfClosed();
     try (final IngestExternalFileOptions ingest =
-        new IngestExternalFileOptions().setMoveFiles(move)) {
+        new IngestExternalFileOptions()
+            .setMoveFiles(move)
+            .setSnapshotConsistency(snapshotConsistency)) {
       getDB().ingestExternalFile(safeColumnHandle(segment), files, ingest);
     }
   }

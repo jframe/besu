@@ -92,6 +92,13 @@ class ProtoEpochsTest {
   }
 
   @Test
+  void spansGroupShortEpochsUntilTheyCoverTheSpanLength() {
+    final long[] starts = {0, 40, 90, 100, 160, 300, 310};
+    assertThat(ProtoEpochs.Bounds.spansOf(starts, 100)).containsExactly(0, 0, 0, 1, 1, 2, 2);
+    assertThat(ProtoEpochs.Bounds.spansOf(new long[] {0, 100, 200}, 100)).containsExactly(0, 1, 2);
+  }
+
+  @Test
   void sealKeepsCanonicalRowsAndReadsWalkBothRanges() throws InterruptedException {
     assumeTrue(ProtoEpochs.on() && ProtoConfig.NODE_HISTORY_ON);
     ProtoEpochs.install(db, (block, tag) -> tag.equals(TAG), OptionalLong::empty);
@@ -116,17 +123,17 @@ class ProtoEpochsTest {
   }
 
   @Test
-  void firstRowOfANodeInEachEpochIsStoredWhole() {
+  void firstRowOfANodeInEachSpanIsStoredWhole() {
     assumeTrue(ProtoEpochs.on());
     final Bytes a = Bytes.of(1, 2);
     final Bytes b = Bytes.of(1, 3);
-    assertThat(ProtoEpochs.firstInEpoch(a, 100)).isTrue();
-    assertThat(ProtoEpochs.firstInEpoch(a, 101)).isFalse();
-    assertThat(ProtoEpochs.firstInEpoch(b, 102)).isTrue();
-    // the next epoch starts afresh, and a late write to the old one is stored whole
-    assertThat(ProtoEpochs.firstInEpoch(a, 110)).isTrue();
-    assertThat(ProtoEpochs.firstInEpoch(a, 105)).isTrue();
-    assertThat(ProtoEpochs.firstInEpoch(a, 111)).isFalse();
+    assertThat(ProtoEpochs.firstInSpan(a, 100)).isTrue();
+    assertThat(ProtoEpochs.firstInSpan(a, 101)).isFalse();
+    assertThat(ProtoEpochs.firstInSpan(b, 102)).isTrue();
+    // with fixed epochs a span is an epoch: the next starts afresh, a late write is stored whole
+    assertThat(ProtoEpochs.firstInSpan(a, 110)).isTrue();
+    assertThat(ProtoEpochs.firstInSpan(a, 105)).isTrue();
+    assertThat(ProtoEpochs.firstInSpan(a, 111)).isFalse();
   }
 
   @Test

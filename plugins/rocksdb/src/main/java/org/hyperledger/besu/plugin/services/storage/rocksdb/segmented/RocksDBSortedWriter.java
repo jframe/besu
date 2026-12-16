@@ -114,7 +114,8 @@ final class RocksDBSortedWriter implements SortedWriter {
       // RocksDB refuses to finish a file without entries, and there is nothing to add anyway
       if (!empty) {
         writer.finish();
-        storage.ingest(segment, List.of(file.toString()), true);
+        // sequence number 0, so the file is never rewritten at the bottom level to clear it
+        storage.ingest(segment, List.of(file.toString()), true, false);
       }
     } catch (final RocksDBException e) {
       throw RocksDBTransaction.storageException(e);

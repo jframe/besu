@@ -93,8 +93,32 @@ public final class ProtoEpochs {
   private static volatile Bounds bounds = new Bounds(new long[] {0});
   private static final AtomicLong OPEN_BYTES = new AtomicLong();
 
-  /** The first block of each epoch so far, ascending; the last epoch is still open. */
-  record Bounds(long[] starts) {
+  /**
+   * The first block of each epoch so far, ascending; the last epoch is still open. A span is a run
+   * of epochs at least {@link #BLOCKS} long, so short epochs don't each add a full copy per node.
+   */
+  record Bounds(long[] starts, int[] spans) {
+    Bounds(final long[] starts) {
+      this(starts, spansOf(starts, BLOCKS));
+    }
+
+    static int[] spansOf(final long[] starts, final long spanBlocks) {
+      final int[] spans = new int[starts.length];
+      long spanStart = starts[0];
+      for (int i = 1; i < starts.length; i++) {
+        final boolean opens = starts[i] - spanStart >= spanBlocks;
+        spans[i] = spans[i - 1] + (opens ? 1 : 0);
+        if (opens) {
+          spanStart = starts[i];
+        }
+      }
+      return spans;
+    }
+
+    int span(final int e) {
+      return spans[e];
+    }
+
     int epoch(final long block) {
       final int at = Arrays.binarySearch(starts, block);
       return at >= 0 ? at : -at - 2;
@@ -203,29 +227,29 @@ public final class ProtoEpochs {
         through);
   }
 
-  // nodes already written in the newest epoch, so their first row there can be stored whole
+  // nodes already written in the newest span, so their first row there can be stored whole
   private static final long FIRST_NODES = Long.getLong("besu.proto.epochFirstNodes", 64_000_000L);
 
-  private record Written(int epoch, BloomFilter<byte[]> nodes) {}
+  private record Written(int span, BloomFilter<byte[]> nodes) {}
 
   private static final AtomicReference<Written> WRITTEN =
       new AtomicReference<>(new Written(-1, null));
 
   /**
-   * Whether this is the node's first row in the block's epoch, so it should be stored whole: a read
-   * walking forward then stops by the next epoch the node changed in. A wrong "no" from the bloom
+   * Whether this is the node's first row in the block's span, so it should be stored whole: a read
+   * walking forward then stops by the next span the node changed in. A wrong "no" from the bloom
    * only stores a diff, so reads stay correct.
    */
-  public static boolean firstInEpoch(final Bytes nodeKey, final long block) {
-    final int e = epoch(block);
+  public static boolean firstInSpan(final Bytes nodeKey, final long block) {
+    final int s = span(epoch(block));
     Written w = WRITTEN.get();
-    if (w.epoch() < e) {
+    if (w.span() < s) {
       final Written next =
-          new Written(e, BloomFilter.create(Funnels.byteArrayFunnel(), FIRST_NODES, 0.01));
+          new Written(s, BloomFilter.create(Funnels.byteArrayFunnel(), FIRST_NODES, 0.01));
       w = WRITTEN.compareAndSet(w, next) ? next : WRITTEN.get();
     }
-    // a late write to an older epoch: storing it whole is always correct
-    if (w.epoch() != e) {
+    // a late write to an older span: storing it whole is always correct
+    if (w.span() != s) {
       return true;
     }
     return w.nodes().put(nodeKey.toArrayUnsafe());
@@ -237,6 +261,10 @@ public final class ProtoEpochs {
       throw new IllegalStateException("block " + block + " is past the last epoch");
     }
     return (int) e;
+  }
+
+  static int span(final int e) {
+    return EPOCH_BYTES > 0 ? bounds.span(e) : e;
   }
 
   static long start(final int e) {

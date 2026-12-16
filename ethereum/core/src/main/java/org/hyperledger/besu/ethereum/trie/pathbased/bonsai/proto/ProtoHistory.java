@@ -432,7 +432,7 @@ public final class ProtoHistory {
         Bytes patch = null;
         if (ProtoConfig.NODE_HISTORY_DIFF
             && !noNode
-            && !(ProtoEpochs.on() && ProtoEpochs.firstInEpoch(key, header.getNumber()))
+            && !(ProtoEpochs.on() && ProtoEpochs.firstInSpan(key, header.getNumber()))
             && !isFullAnchor(key, header.getNumber())) {
           patch = BinaryDiffCodec.encode(node, prior);
         }

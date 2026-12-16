@@ -185,7 +185,8 @@ public interface SegmentedKeyValueStorage extends Closeable {
   /**
    * Starts adding entries to a segment in increasing key order, written to a file then added to the
    * segment at once, without going through the memtable and its compactions. Storage that cannot
-   * add files falls back to a batch transaction.
+   * add files falls back to a batch transaction. Snapshots open at the commit may see the entries,
+   * so write only keys no open snapshot reads.
    *
    * @param segment the segment the entries are added to
    * @return the writer, not shared between threads
