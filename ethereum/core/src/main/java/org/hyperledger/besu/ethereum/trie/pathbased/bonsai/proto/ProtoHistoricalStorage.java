@@ -41,6 +41,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import org.apache.tuweni.bytes.Bytes;
@@ -53,6 +54,8 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
   private final long chainHead;
   // the newest sealed epoch this snapshot routes to the sealed range
   private final long sealedThrough;
+  private final long accountsThrough;
+  private final long storageThrough;
   private final ProtoHistory.Canonical canonical;
 
   /**
@@ -76,6 +79,14 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
     this.block = block;
     this.chainHead = chainHead;
     this.sealedThrough = ProtoEpochs.on() ? ProtoEpochs.sealedThrough(snapshot) : -1;
+    this.accountsThrough =
+        ProtoEpochs.valuesSealed()
+            ? ProtoEpochs.sealedThrough(snapshot, ProtoEpochs.Table.ACCOUNTS)
+            : -1;
+    this.storageThrough =
+        ProtoEpochs.valuesSealed()
+            ? ProtoEpochs.sealedThrough(snapshot, ProtoEpochs.Table.STORAGE)
+            : -1;
     this.canonical = canonical;
   }
 
@@ -87,9 +98,15 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
       final boolean storage, final Bytes key, final ProtoHistory.Canonical canonical) {
     // empty: no canonical change after the block, so the head value holds; else the raw value then
     final Optional<byte[]> prior =
-        ProtoHistory.canonicalAfter(
-                db, storage ? PROTO_STORAGE_HISTORY : PROTO_ACCOUNT_HISTORY, key, block, canonical)
-            .map(n -> n.value().orElse(new byte[0]));
+        ProtoEpochs.valuesSealed()
+            ? sealedValueAfter(storage, key, canonical)
+            : ProtoHistory.canonicalAfter(
+                    db,
+                    storage ? PROTO_STORAGE_HISTORY : PROTO_ACCOUNT_HISTORY,
+                    key,
+                    block,
+                    canonical)
+                .map(n -> n.value().orElse(new byte[0]));
     if (prior.isPresent()) {
       return prior.get().length == 0 ? Optional.empty() : Optional.of(Bytes.wrap(prior.get()));
     }
@@ -98,6 +115,31 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
             () ->
                 db.get(storage ? ACCOUNT_STORAGE_STORAGE : ACCOUNT_INFO_STATE, key.toArrayUnsafe())
                     .map(Bytes::wrap));
+  }
+
+  // the first canonical value history row after the block, over the epochs
+  private Optional<byte[]> sealedValueAfter(
+      final boolean storage, final Bytes key, final ProtoHistory.Canonical canonical) {
+    final byte[][] value = new byte[1][];
+    ProtoEpochs.walk(
+        db,
+        table(storage),
+        key,
+        block,
+        storage ? storageThrough : accountsThrough,
+        chainHead,
+        (b, tag, v) -> {
+          if (tag != null && !canonical.isCanonical(b, tag)) {
+            return true;
+          }
+          value[0] = v;
+          return false;
+        });
+    return Optional.ofNullable(value[0]);
+  }
+
+  private static ProtoEpochs.Table table(final boolean storage) {
+    return storage ? ProtoEpochs.Table.STORAGE : ProtoEpochs.Table.ACCOUNTS;
   }
 
   @Override
@@ -347,30 +389,84 @@ public class ProtoHistoricalStorage extends BonsaiWorldStateKeyValueStorage {
       final Bytes32 nodeHash,
       final ProtoHistory.Canonical canonical) {
     final Set<Bytes> tried = new LinkedHashSet<>();
-    for (final SegmentIdentifier segment :
-        storage
-            ? List.of(ACCOUNT_STORAGE_STORAGE, PROTO_STORAGE_HISTORY)
-            : List.of(ACCOUNT_INFO_STATE, PROTO_ACCOUNT_HISTORY)) {
-      // one seek per distinct key: a hot key's many history entries can't hide the keys after it
-      Bytes from = Bytes.wrap(seek);
-      while (true) {
-        final Optional<Bytes> next = firstKeyFrom(segment, from);
-        if (next.isEmpty() || !underLocation(next.get(), prefix, location)) {
-          break;
-        }
-        final Bytes full = next.get().slice(0, prefix.size() + 32);
-        // past every entry of this key: its history keys are full ‖ 12 byte suffix
-        from = Bytes.concatenate(full, Bytes.repeat((byte) 0xff, ProtoHistory.SUFFIX_BYTES + 1));
-        if (!tried.add(full)) {
-          continue;
-        }
-        final Optional<Bytes> leaf = leafFor(storage, full, prefix, location, nodeHash, canonical);
-        if (leaf.isPresent()) {
-          return leaf;
-        }
+    final SegmentIdentifier flat = storage ? ACCOUNT_STORAGE_STORAGE : ACCOUNT_INFO_STATE;
+    Optional<Bytes> leaf =
+        scanKeys(
+            from -> firstKeyFrom(flat, from),
+            1,
+            storage,
+            prefix,
+            location,
+            seek,
+            nodeHash,
+            canonical,
+            tried);
+    if (leaf.isPresent()) {
+      return leaf;
+    }
+    if (!ProtoEpochs.valuesSealed()) {
+      final SegmentIdentifier history = storage ? PROTO_STORAGE_HISTORY : PROTO_ACCOUNT_HISTORY;
+      return scanKeys(
+          from -> firstKeyFrom(history, from),
+          ProtoHistory.SUFFIX_BYTES + 1,
+          storage,
+          prefix,
+          location,
+          seek,
+          nodeHash,
+          canonical,
+          tried);
+    }
+    // a key that existed at the block and is gone since has a row in an epoch after it
+    final ProtoEpochs.Table table = table(storage);
+    final long through = storage ? storageThrough : accountsThrough;
+    final int last = ProtoEpochs.epoch(table, Math.max(chainHead, block + 1));
+    for (int e = ProtoEpochs.epoch(table, block + 1); e <= last && leaf.isEmpty(); e++) {
+      final int epoch = e;
+      final boolean live = e > through;
+      leaf =
+          scanKeys(
+              from -> ProtoEpochs.firstKeyInEpoch(db, table, epoch, live, from),
+              (live ? 8 : 4) + 1,
+              storage,
+              prefix,
+              location,
+              seek,
+              nodeHash,
+              canonical,
+              tried);
+    }
+    return leaf;
+  }
+
+  // one seek per distinct key: a hot key's many history rows can't hide the keys after it
+  private Optional<Bytes> scanKeys(
+      final Function<Bytes, Optional<Bytes>> firstKey,
+      final int suffixBytes,
+      final boolean storage,
+      final Bytes prefix,
+      final Bytes location,
+      final byte[] seek,
+      final Bytes32 nodeHash,
+      final ProtoHistory.Canonical canonical,
+      final Set<Bytes> tried) {
+    Bytes from = Bytes.wrap(seek);
+    while (true) {
+      final Optional<Bytes> next = firstKey.apply(from);
+      if (next.isEmpty() || !underLocation(next.get(), prefix, location)) {
+        return Optional.empty();
+      }
+      final Bytes full = next.get().slice(0, prefix.size() + 32);
+      // past every row of this key: full ‖ its suffix
+      from = Bytes.concatenate(full, Bytes.repeat((byte) 0xff, suffixBytes));
+      if (!tried.add(full)) {
+        continue;
+      }
+      final Optional<Bytes> leaf = leafFor(storage, full, prefix, location, nodeHash, canonical);
+      if (leaf.isPresent()) {
+        return leaf;
       }
     }
-    return Optional.empty();
   }
 
   private Optional<Bytes> firstKeyFrom(final SegmentIdentifier segment, final Bytes from) {

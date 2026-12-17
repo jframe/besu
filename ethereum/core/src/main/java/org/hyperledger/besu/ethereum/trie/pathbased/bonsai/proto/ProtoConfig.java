@@ -53,6 +53,18 @@ public final class ProtoConfig {
 
   public static final boolean NODE_HISTORY_ON = !"off".equals(NODE_HISTORY);
   public static final boolean NODE_HISTORY_DIFF = "diff".equals(NODE_HISTORY);
+
+  /** Seal account and storage value history too, in groups of node history epochs. */
+  public static final boolean SEALED_VALUES =
+      VALUE_HISTORY
+          && NODE_HISTORY_ON
+          && SEALED_EPOCH_BLOCKS > 0
+          && Boolean.getBoolean("besu.proto.sealedValues");
+
+  /** Node history epochs per value history epoch, so deep value reads visit few epochs. */
+  public static final int VALUE_EPOCH_GROUP =
+      Math.max(1, Integer.getInteger("besu.proto.valueEpochGroup", 16));
+
   public static final boolean TRIE_STRATEGY = LEAFLESS || NODE_HISTORY_ON;
 
   private ProtoConfig() {}

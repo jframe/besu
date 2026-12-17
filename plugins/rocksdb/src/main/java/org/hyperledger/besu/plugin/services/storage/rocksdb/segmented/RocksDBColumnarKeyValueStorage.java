@@ -300,11 +300,12 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
             .setBlobCompressionType(CompressionType.LZ4_COMPRESSION)
             .setTableFormatConfig(basedTableConfig)
             .setLevelCompactionDynamicLevelBytes(dynamicLevelBytes);
-    if (sealedEpochs(segment)) {
-      // keys start with a 2 byte epoch and a 4 byte hash of the node key: the bloom covers that
-      // prefix, and no file holds rows of two epochs, so a sealed epoch's live rows drop whole
+    final int sealedPrefix = sealedEpochPrefix(segment);
+    if (sealedPrefix > 0) {
+      // keys start with a 2 byte epoch: the bloom covers the epoch and the start of the key, and no
+      // file holds rows of two epochs, so a sealed epoch's live rows drop whole
       cfOptions
-          .useFixedLengthPrefixExtractor(6)
+          .useFixedLengthPrefixExtractor(sealedPrefix)
           .setSstPartitionerFactory(new SstPartitionerFixedPrefixFactory(2));
     }
     if (Boolean.getBoolean("besu.proto.zstdHistory") && segment.getName().startsWith("PROTO_")) {
@@ -368,7 +369,7 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
   // clear sequence numbers, is wasted; RocksJava only sets this through an options string
   private ColumnFamilyOptions baseColumnFamilyOptions(final SegmentIdentifier segment) {
     final long delay = Long.getLong("besu.proto.bottommostDelay", 3600L);
-    if (!sealedEpochs(segment) || delay <= 0) {
+    if (sealedEpochPrefix(segment) == 0 || delay <= 0) {
       return new ColumnFamilyOptions();
     }
     final Properties props = new Properties();
@@ -382,9 +383,19 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
     return fromProps;
   }
 
-  private static boolean sealedEpochs(final SegmentIdentifier segment) {
-    return Long.getLong("besu.proto.sealedEpochs", 0L) > 0
-        && "PROTO_NODE_HISTORY".equals(segment.getName());
+  // the bloom prefix of a history table sealed in epochs, or 0: the epoch and 4 bytes of the node
+  // key's hash, the account hash, or the account hash and the slot hash
+  private static int sealedEpochPrefix(final SegmentIdentifier segment) {
+    if (Long.getLong("besu.proto.sealedEpochs", 0L) <= 0) {
+      return 0;
+    }
+    final boolean values = Boolean.getBoolean("besu.proto.sealedValues");
+    return switch (segment.getName()) {
+      case "PROTO_NODE_HISTORY" -> 6;
+      case "PROTO_ACCOUNT_HISTORY" -> values ? 6 : 0;
+      case "PROTO_STORAGE_HISTORY" -> values ? 38 : 0;
+      default -> 0;
+    };
   }
 
   /***
@@ -405,7 +416,7 @@ public abstract class RocksDBColumnarKeyValueStorage implements SegmentedKeyValu
     blockCaches.add(cache);
     // history is read by seeks, which can't use whole key blooms, and its blooms took 8 GiB on
     // mainnet
-    final boolean prefixBloom = sealedEpochs(segment);
+    final boolean prefixBloom = sealedEpochPrefix(segment) > 0;
     final boolean noBloom =
         !prefixBloom
             && Boolean.getBoolean("besu.proto.historyNoBloom")

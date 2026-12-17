@@ -345,10 +345,7 @@ public final class ProtoHistory {
       if (prior.equals(encode(change.getValue().getUpdated()))) {
         continue;
       }
-      tx.put(
-          PROTO_ACCOUNT_HISTORY,
-          Bytes.concatenate(change.getKey().addressHash().getBytes(), suffix).toArrayUnsafe(),
-          prior.toArrayUnsafe());
+      putValue(tx, PROTO_ACCOUNT_HISTORY, change.getKey().addressHash().getBytes(), suffix, prior);
     }
     for (final Map.Entry<
             Address, ? extends Map<StorageSlotKey, ? extends TrieLog.LogTuple<UInt256>>>
@@ -360,12 +357,29 @@ public final class ProtoHistory {
           continue;
         }
         final UInt256 prior = value.getPrior();
-        tx.put(
+        putValue(
+            tx,
             PROTO_STORAGE_HISTORY,
-            Bytes.concatenate(accountHash, slot.getKey().getSlotHash().getBytes(), suffix)
-                .toArrayUnsafe(),
-            prior == null || prior.isZero() ? new byte[0] : prior.toMinimalBytes().toArrayUnsafe());
+            Bytes.concatenate(accountHash, slot.getKey().getSlotHash().getBytes()),
+            suffix,
+            prior == null || prior.isZero() ? Bytes.EMPTY : prior.toMinimalBytes());
       }
+    }
+  }
+
+  private static void putValue(
+      final SegmentedKeyValueStorageTransaction tx,
+      final SegmentIdentifier segment,
+      final Bytes key,
+      final Bytes suffix,
+      final Bytes prior) {
+    if (ProtoEpochs.valuesSealed()) {
+      final Bytes historyKey =
+          ProtoEpochs.liveValueKey(key, suffix.slice(0, 8).toLong(), suffix.slice(8, TAG_BYTES));
+      ProtoEpochs.wrote(historyKey.size() + prior.size());
+      tx.put(segment, historyKey.toArrayUnsafe(), prior.toArrayUnsafe());
+    } else {
+      tx.put(segment, Bytes.concatenate(key, suffix).toArrayUnsafe(), prior.toArrayUnsafe());
     }
   }
 
